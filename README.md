@@ -62,7 +62,11 @@ Turn it off with `enabled: false` in `.pm-sync.local.md`, or delete the file.
 
 ## What the hooks do
 
-The hooks cannot call the board themselves. They keep a local record of the board calls
+There are two hook scripts. `pm-sync` (this section) keeps the board in step with the
+repository and never touches the network. `pm-heartbeat` (the next section) renews the
+leases on cards an agent has claimed.
+
+The `pm-sync` hooks cannot call the board themselves. They keep a local record of the board calls
 Claude makes, and they tell Claude what to record, blocking a step when the board falls
 behind. Claude makes every board call. In a repository without a personal
 `.pm-sync.local.md`, every hook exits at once and says nothing.
@@ -93,6 +97,49 @@ The hooks do not:
 - move a card to Complete, or delete or archive anything;
 - see changes made outside Claude (your own edits, other tools) until the next `Stop`, or
   board changes until the next `repo_context` call.
+
+## Lease heartbeat for claimed cards
+
+On a board where several agents work at once, an agent takes a card with `claim_item`.
+The claim carries a lease of 30 minutes. While the lease is alive the board shows the
+card as "Working now"; when it runs out the card shows as "Stale" and anyone may take it
+over. The `pm-heartbeat` hook keeps the lease alive while the agent works, so the agent
+never spends a board call on it.
+
+It needs a **hook key**: a second, much narrower credential for your connection. With it
+the hook can renew leases and read the agent's own claims, the next cards and its inbox.
+It cannot create, change, move or comment on anything, and it can never do more than
+the connection itself.
+
+1. In the PMS, open Admin, MCP agents, your connection, and choose **Create hook key**.
+   Copy the key. It is shown once.
+2. In a terminal of your own (not through the agent), run:
+   ```bash
+   node "$CLAUDE_PLUGIN_ROOT/hooks/install.mjs" --hook-key
+   ```
+   The system keychain asks for the key and stores it. The key never goes into a file,
+   the config, a command line or a chat. Outside a plugin session, use the path to
+   `plugins/pms/hooks/install.mjs` in your copy of this repository.
+3. Optional: add a `claims` block to `.pm-sync.local.md` (see `config.example.md`) to
+   set the session label the agent claims with.
+
+| Hook | Called when | What it does |
+| --- | --- | --- |
+| `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the cards this connection holds, the next three cards to claim and its unread notifications. |
+| `PostToolUse` | After a board claim call, an edit or a shell command | Notes a `claim_item` or `release_item` Claude made. When ten minutes have passed since the last renewal, renews every lease this session holds. A renewed lease prints nothing. |
+| `UserPromptSubmit` | You send a prompt | Renews when due. |
+| `Stop` | Claude finishes its reply | Renews when due. Shows you one line naming the cards the session still holds. It never blocks. |
+
+If someone takes a card over, the next renewal reports it as lost and the hook tells
+Claude to stop work on that card. If the board cannot be reached the hook tries again
+every two minutes, and warns Claude to renew by hand only when the lease is nearly gone.
+
+Without a stored key the hook makes no call and stays silent. It only ever sends the key
+to the board address (https, or http on localhost), and only in a repository whose
+`.pm-sync.local.md` is your own untracked file. Turn it off with `heartbeat: false` in
+the `claims` block, or remove the key with `install.mjs --remove-hook-key`. This hook
+runs from the plugin only; the settings-file install for Codex and Grok does not include
+it yet.
 
 ## For Claude
 
@@ -155,15 +202,17 @@ claude plugin uninstall pms@drg-pms
 
 ## What runs on your machine
 
-The hooks are plain Node.js with no dependencies (`plugins/pms/hooks`). They make no
-network calls: they read what Claude sent to and received from the board tools, and print
-instructions back to Claude. In a repository with sync on they write small state files in
+The hooks are plain Node.js with no dependencies (`plugins/pms/hooks`). The `pm-sync`
+hooks make no network calls: they read what Claude sent to and received from the board
+tools, and print instructions back to Claude. The `pm-heartbeat` hook makes one kind of
+call, to your board's MCP address, and only when you have stored a hook key for it (see
+"Lease heartbeat for claimed cards"). In a repository with sync on they write small state files in
 `.git` (a card mirror shared by the repository's worktrees, plus one file per checkout for
 its clocks), a log (`.pm-sync.log.md` by default, always a `.md` file outside `.git`) and a queue of
 failed board writes in `.pm-sync/outbox.jsonl`. Without a `.pm-sync.local.md` they exit
-before spawning git at all. The agent makes every board call, with your connection's
-permissions. The plugin holds no keys or tokens; signing in stores your own token in
-Claude Code.
+before spawning git at all. The agent makes every other board call, with your connection's
+permissions. The plugin ships no keys or tokens: signing in stores your own token in
+Claude Code, and a hook key, if you add one, lives in your system keychain.
 
 ## Contributing
 

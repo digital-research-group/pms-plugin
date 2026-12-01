@@ -71,6 +71,25 @@ Do these in order, and stop at the first one that cannot be done.
    line naming the file and the first error; fix it and re-run. The gates apply from the
    next session, because the context is injected at session start.
 
+## Lease heartbeat (optional, for boards that use claims)
+
+When agents take cards with `claim_item`, a hook can renew the leases so you never call
+`heartbeat` yourself. It needs a hook key that only the person can set up. Never ask for
+the key, never read it, and never run the storing command yourself: it refuses to run
+without a terminal of the person's own.
+
+Tell them the three steps, then stop:
+1. In the PMS: Admin, MCP agents, their connection, **Create hook key**. Copy it once.
+2. In their own terminal: `node "<plugin root>/hooks/install.mjs" --hook-key`, with the
+   real path from `echo "$CLAUDE_PLUGIN_ROOT"`. The keychain asks for the key.
+3. Optional: a `claims` block in `.pm-sync.local.md` with their `session` label
+   (`config.example.md` shows it). You may add that block for them.
+
+With a key stored, each session start shows the cards you hold, the next cards and your
+unread notifications. If a hook message says a card is no longer yours, stop work on it
+and say so. If it says the heartbeat is off or the key was refused, tell the person;
+until then call `heartbeat` yourself every 10 minutes for the cards you hold.
+
 ## Updates
 
 The hooks and this skill update with the plugin. Suggest turning on auto-update for the

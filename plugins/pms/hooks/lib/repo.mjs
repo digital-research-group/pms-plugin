@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative as relativePath, resolve } from 'node:path'
 import { matchesAny } from './glob.mjs'
 
 export const GIT_TIMEOUT_MS = 1000
@@ -176,4 +176,12 @@ export function cachedTrust(repo, path, check) {
     } catch { /* Best effort: the check simply runs again. */ }
   }
   return trust
+}
+
+/** 'personal' (untracked in the work tree), 'committed', or 'unchecked' when git cannot say. */
+export function configTrust(root, path) {
+  try {
+    // icase: on a case-insensitive disk a committed .PM-SYNC.local.md is read as ours.
+    return gitText(root, ['ls-files', '-z', '--', `:(icase)${relativePath(root, path)}`]) === '' ? 'personal' : 'committed'
+  } catch { return 'unchecked' }
 }

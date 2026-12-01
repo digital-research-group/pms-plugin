@@ -7,8 +7,12 @@ vulnerability"). Do not open a public issue.
 
 ## What this plugin holds
 
-- No keys, tokens or passwords. Signing in to the MCP server stores your own token in
-  Claude Code; the plugin only names the server's public address.
+- No keys, tokens or passwords ship with it. Signing in to the MCP server stores your own
+  token in Claude Code; the plugin only names the server's public address.
+- An optional hook key, if you add one, is kept in your system keychain and nowhere else.
+  It can renew task leases and read the agent's own claims, next cards and inbox. The
+  heartbeat hook sends it only to the board address, over https (http on localhost
+  only), and only in a repository whose config git confirms is your own untracked file.
 - Access is decided by the server: your connection's role and granted tools in the
   Project Management System. Installing the plugin grants nothing.
 
