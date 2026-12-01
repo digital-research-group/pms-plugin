@@ -215,7 +215,7 @@ export function sanitizeBoardText(value, max) {
 }
 
 /** The JSON values a tool_response may carry, in any of the transport shapes the connector uses. */
-function payloads(response) {
+export function payloads(response) {
   const parse = (text) => { try { return JSON.parse(text) } catch { return undefined } }
   if (typeof response === 'string') { const value = parse(response); return value === undefined ? [] : [value] }
   if (Array.isArray(response)) {

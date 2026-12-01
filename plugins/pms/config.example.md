@@ -61,6 +61,19 @@ enforce:
   # Delete the line to switch that shorter bound off.
   verify_command: '\b(vitest|jest|pytest|go test|tsc\b|npm\b[^\n]*\btest\b|pnpm\b[^\n]*\b(test|build)\b)'
 
+# Optional. Claims and the lease heartbeat, for boards where several agents work at once.
+# The heartbeat needs a hook key in the system keychain (README, "Lease heartbeat for
+# claimed cards"); without one it does nothing. Delete the block if you do not use claims.
+claims:
+  # The session label the agent claims cards with. It shows on the card.
+  session: YOUR-ACCOUNT/your-team
+  # Renew every lease this session holds this often while the agent works.
+  heartbeat_minutes: 10
+  # How long each renewal keeps a card. At least twice heartbeat_minutes, at most 240.
+  lease_minutes: 30
+  # Set false to switch the heartbeat off here without removing the key.
+  heartbeat: true
+
 # Where the human-readable live log is written. Git-ignore it. Defaults to
 # .pm-sync.log.md beside a root config, .claude/pm-sync.log.md beside a .claude one.
 log: .pm-sync.log.md

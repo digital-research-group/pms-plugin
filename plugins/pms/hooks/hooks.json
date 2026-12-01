@@ -1,5 +1,5 @@
 {
-  "description": "pm-sync: keep the DRG Project Management board in step with this repo. Silent in repos without .pm-sync.local.md.",
+  "description": "pm-sync: keep the DRG Project Management board in step with this repo. Silent in repos without .pm-sync.local.md. pm-heartbeat: renew the leases on cards this session claimed, with a hook key from the system keychain; silent and offline without one.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,16 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-sync.mjs\" session-start",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-heartbeat.mjs\" session-start",
             "timeout": 10
           }
         ]
@@ -20,6 +30,16 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-sync.mjs\" user-prompt",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-heartbeat.mjs\" user-prompt",
             "timeout": 10
           }
         ]
@@ -47,6 +67,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "mcp__.*__(items|claim_item|release_item|set_status|heartbeat)|Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-heartbeat.mjs\" post-tool",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -70,6 +100,16 @@
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-sync.mjs\" stop",
             "timeout": 20,
             "statusMessage": "Checking board sync"
+          }
+        ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/pm-heartbeat.mjs\" stop",
+            "timeout": 10
           }
         ]
       }

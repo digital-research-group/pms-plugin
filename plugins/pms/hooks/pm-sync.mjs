@@ -22,6 +22,7 @@ import { join, relative as relativePath, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { blockOutput, contextOutput, denyOutput, detectClient, looksFailed, normalizeInput } from './lib/client.mjs'
 import { DEFAULT_CONFIG_RELATIVE, loadConfig, NEUTRAL_CONFIG_RELATIVE } from './lib/config.mjs'
+import { AUTO_CONNECTOR, connectorCall } from './lib/connector.mjs'
 import { matchesAny, repoRelative } from './lib/glob.mjs'
 import {
   activeCards, changedBetween, KEEP_MS, keptFiles, loadLocal, loadState, localStateFilePath, openSubtasks, parseConnectorResponse,
@@ -29,7 +30,7 @@ import {
   writeLogFile,
 } from './lib/mirror.mjs'
 import { clearWrite, OUTBOX_LIMIT, OUTBOX_RELATIVE, queueWrite, readOutbox } from './lib/outbox.mjs'
-import { cachedTrust, configNearby, gitText, originUrl, ownCommits, readHead, repoInfo, rootKey } from './lib/repo.mjs'
+import { cachedTrust, configNearby, configTrust, gitText, originUrl, ownCommits, readHead, repoInfo, rootKey } from './lib/repo.mjs'
 import { gitEvent, isReadOnlyCommand } from './lib/shell.mjs'
 
 const NUDGE_COOLDOWN_MS = 5 * 60 * 1000
@@ -43,9 +44,6 @@ const FRESH_KNOWN_MAX = 50
 const ARGS_MAX = 1000
 const LIST_MAX = 10
 const COMMITS_SHOWN = 5
-/** Group tools take { action, arguments }; one tool per action carries them at the top level. */
-const AUTO_CONNECTOR = 'auto'
-const GROUP_TOOLS = new Set(['boards', 'items', 'inbox', 'files', 'structure', 'automations', 'admin', 'recycle_bin'])
 // Links between a card and the repo: not work to record, but a board write that answers a git event.
 const LINK_ACTIONS = new Set(['link_item_github', 'update_item_github_link'])
 const REVIEW_LANE = /\b(qa|review|in[\s-]?review|testing|verify|verification)\b/i
@@ -53,14 +51,6 @@ const DONE_LANE = /\b(done|complete|completed|finished|merged|shipped|closed)\b/
 
 function readInput() {
   try { return JSON.parse(readFileSync(0, 'utf8') || '{}') } catch { return {} }
-}
-
-/** 'personal' (untracked in the work tree), 'committed', or 'unchecked' when git cannot say. */
-function configTrust(root, path) {
-  try {
-    // icase: on a case-insensitive disk a committed .PM-SYNC.local.md is read as ours.
-    return gitText(root, ['ls-files', '-z', '--', `:(icase)${relativePath(root, path)}`]) === '' ? 'personal' : 'committed'
-  } catch { return 'unchecked' }
 }
 
 /** The settings file of an older in-repo install whose hook script still exists, when run from the plugin. */
@@ -114,30 +104,8 @@ const inject = (hookEventName, additionalContext) => { emit(contextOutput(client
 const minutes = (ms) => Math.max(1, Math.round(ms / 60000))
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
-/**
- * The tool name after the connector prefix, or null when the call is not the board's. With
- * `connector: auto` any MCP server name counts (Codex and Grok name the server whatever the
- * person chose): the mirror keeps only responses about this board, so another server's
- * look-alike tool changes no card.
- */
-function connectorSuffix(config, toolName) {
-  if (config.connector === AUTO_CONNECTOR) return /^mcp__.+__([A-Za-z0-9_]+)$/.exec(toolName)?.[1] ?? null
-  return toolName.startsWith(config.connector) ? toolName.slice(config.connector.length) : null
-}
-
 /** How the instructions name a connector tool. */
 const toolHint = (config, suffix) => (config.connector === AUTO_CONNECTOR ? `the board connector's ${suffix} tool` : `${config.connector}${suffix}`)
-
-/** The board call a tool name and input describe, in either tool layout, or null. */
-function connectorCall(config, toolName, toolInput) {
-  const suffix = connectorSuffix(config, toolName)
-  if (!suffix) return null
-  if (GROUP_TOOLS.has(suffix)) {
-    const action = typeof toolInput?.action === 'string' ? toolInput.action : ''
-    return action ? { action, args: toolInput?.arguments ?? {} } : null
-  }
-  return { action: suffix, args: toolInput ?? {} }
-}
 
 /**
  * A tool's path as a tracked repo-relative path, or null.

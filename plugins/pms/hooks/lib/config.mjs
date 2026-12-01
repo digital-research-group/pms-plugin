@@ -21,7 +21,8 @@ export const DEFAULT_STALE_VERIFY_MINUTES = 2
 const ID = /^[A-Za-z0-9-]{8,64}$/
 const CONNECTOR = /^mcp__[A-Za-z0-9_-]+__$/
 const KNOWN = {
-  root: ['enabled', 'board', 'lanes', 'active_lane', 'protected_priority', 'connector', 'track', 'enforce', 'log'],
+  root: ['enabled', 'board', 'lanes', 'active_lane', 'protected_priority', 'connector', 'track', 'enforce', 'log', 'claims'],
+  claims: ['session', 'heartbeat', 'heartbeat_minutes', 'lease_minutes', 'url'],
   board: ['name', 'id', 'url', 'owner'],
   enforce: ['block_edits_without_active_card', 'stale_work_minutes', 'stale_verify_minutes', 'verify_command'],
 }
@@ -118,12 +119,52 @@ function logOf(value, root, errors, fallback) {
   return relative
 }
 
+export const DEFAULT_HEARTBEAT_MINUTES = 10
+export const DEFAULT_LEASE_MINUTES = 30
+export const MAX_LEASE_MINUTES = 240
+const SESSION = /^[\w .:/#@-]{1,80}$/
+
+/**
+ * The optional `claims` block: how the heartbeat hook keeps this session's leases alive.
+ * A mistake here falls back to the default with a warning; it never switches board sync off.
+ */
+function claimsOf(value, warnings) {
+  const claims = isMap(value) ? value : {}
+  if (value !== undefined && value !== null && !isMap(value)) warnings.push('claims must be a map of keys (ignored)')
+  const number = (key, fallback, min, max) => {
+    const given = claims[key]
+    if (given === undefined || given === null) return fallback
+    if (typeof given !== 'number' || !Number.isFinite(given) || given < min || given > max) {
+      warnings.push(`claims.${key} must be a number from ${min} to ${max} (using ${fallback})`)
+      return fallback
+    }
+    return given
+  }
+  let session = null
+  if (typeof claims.session === 'string' && claims.session.trim() !== '') {
+    if (SESSION.test(claims.session.trim())) session = claims.session.trim()
+    else warnings.push('claims.session may use letters, digits, spaces and . : / # @ - _ only, up to 80 characters (ignored)')
+  }
+  let url = null
+  if (typeof claims.url === 'string' && claims.url.trim() !== '') url = claims.url.trim()
+  if (claims.heartbeat !== undefined && typeof claims.heartbeat !== 'boolean') warnings.push('claims.heartbeat must be true or false (using true)')
+  const leaseMinutes = Math.round(number('lease_minutes', DEFAULT_LEASE_MINUTES, 5, MAX_LEASE_MINUTES))
+  let heartbeatMinutes = number('heartbeat_minutes', DEFAULT_HEARTBEAT_MINUTES, 1, 120)
+  // A beat must land at least twice inside one lease, or one missed beat loses the card.
+  if (heartbeatMinutes * 2 > leaseMinutes) {
+    warnings.push(`claims.heartbeat_minutes must be at most half of lease_minutes (using ${Math.floor(leaseMinutes / 2)})`)
+    heartbeatMinutes = Math.floor(leaseMinutes / 2)
+  }
+  return { session, url, heartbeat: claims.heartbeat !== false, heartbeatMs: Math.round(heartbeatMinutes * 60 * 1000), leaseMinutes }
+}
+
 function build(parsed, body, root, defaultLog) {
   const errors = []
   const warnings = []
   unknownKeys(parsed, KNOWN.root, '', warnings)
   unknownKeys(parsed.board, KNOWN.board, 'board.', warnings)
   unknownKeys(parsed.enforce, KNOWN.enforce, 'enforce.', warnings)
+  unknownKeys(parsed.claims, KNOWN.claims, 'claims.', warnings)
 
   if (parsed.enabled !== true) {
     errors.push(parsed.enabled === undefined || parsed.enabled === null
@@ -169,6 +210,7 @@ function build(parsed, body, root, defaultLog) {
     staleVerifyMs: minutes(enforce.stale_verify_minutes, 'stale_verify_minutes', DEFAULT_STALE_VERIFY_MINUTES, errors),
     verifyCommand: verifyCommandOf(enforce.verify_command, errors),
     logRelative: logOf(parsed.log, root, errors, defaultLog),
+    claims: claimsOf(parsed.claims, warnings),
     body,
   }
   return { errors, warnings, config: errors.length === 0 ? config : null }
