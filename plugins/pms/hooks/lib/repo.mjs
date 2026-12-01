@@ -178,10 +178,22 @@ export function cachedTrust(repo, path, check) {
   return trust
 }
 
-/** 'personal' (untracked in the work tree), 'committed', or 'unchecked' when git cannot say. */
+/**
+ * 'personal' (the person's own untracked file in this work tree), 'committed', or
+ * 'unchecked' when git cannot say.
+ *
+ * `git ls-files` printing nothing is not enough: it also prints nothing for a path
+ * reached through a tracked symlink or inside a submodule, and both come with a clone.
+ * So the file must really sit at its path under the root (no symlink on the way), and
+ * the directory holding it must belong to this repository and not to a nested one.
+ */
 export function configTrust(root, path) {
   try {
+    const relative = relativePath(root, path)
+    const realRoot = realpathSync(root)
+    if (realpathSync(path) !== join(realRoot, relative)) return 'committed'
+    if (realpathSync(gitText(dirname(path), ['rev-parse', '--show-toplevel']).trim()) !== realRoot) return 'committed'
     // icase: on a case-insensitive disk a committed .PM-SYNC.local.md is read as ours.
-    return gitText(root, ['ls-files', '-z', '--', `:(icase)${relativePath(root, path)}`]) === '' ? 'personal' : 'committed'
+    return gitText(root, ['ls-files', '-z', '--', `:(icase)${relative}`]) === '' ? 'personal' : 'committed'
   } catch { return 'unchecked' }
 }

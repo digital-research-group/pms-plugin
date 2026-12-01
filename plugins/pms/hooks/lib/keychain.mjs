@@ -6,7 +6,9 @@
 //
 //   macOS    the login keychain, through /usr/bin/security
 //   Linux    the Secret Service (GNOME Keyring, KWallet), through secret-tool
-//   any      PMS_HOOK_KEY in the environment, for CI and for systems with neither
+//   any      PMS_HOOK_KEY in the environment, for CI and for systems with neither; it is
+//            used only for the host named in PMS_HOOK_KEY_HOST, so a config cannot send
+//            it to another address
 import { execFileSync, spawnSync } from 'node:child_process'
 
 export const KEYCHAIN_SERVICE = 'pms-hook-key'
@@ -25,13 +27,17 @@ function run(command, args, options = {}) {
 }
 
 /**
- * The hook key for a board address, or null. The environment wins, then the keychain.
+ * The hook key for a board address, or null. Every source is bound to the address's
+ * host: the keychain entry is filed under it, and the environment key counts only when
+ * PMS_HOOK_KEY_HOST names it. A key for one host is never returned for another.
  * Never throws: a locked keychain, a missing tool or a timeout all read as "no key".
  */
 export function readHookKey({ url, env = process.env, platform = process.platform, exec = run } = {}) {
-  if (looksLikeHookKey(env.PMS_HOOK_KEY)) return env.PMS_HOOK_KEY.trim()
   const account = accountFor(url)
   if (!account) return null
+  if (looksLikeHookKey(env.PMS_HOOK_KEY)) {
+    return String(env.PMS_HOOK_KEY_HOST ?? '').trim().toLowerCase() === account ? env.PMS_HOOK_KEY.trim() : null
+  }
   try {
     const value = platform === 'darwin'
       ? exec('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'])
@@ -58,7 +64,7 @@ export function storeHookKey({ url, env = process.env, platform = process.platfo
   } else if (platform === 'linux') {
     result = spawn('secret-tool', ['store', `--label=PMS hook key (${account})`, 'service', KEYCHAIN_SERVICE, 'account', account], { stdio: 'inherit' })
   } else {
-    return { ok: false, message: 'no keychain is supported on this system; set PMS_HOOK_KEY in the environment the hooks run in' }
+    return { ok: false, message: 'no keychain is supported on this system; set PMS_HOOK_KEY and PMS_HOOK_KEY_HOST in the environment the hooks run in' }
   }
   if (result.error) return { ok: false, message: `the keychain tool could not be run (${result.error.code ?? 'error'})` }
   if (result.status !== 0) return { ok: false, message: `the keychain tool exited with ${result.status}` }

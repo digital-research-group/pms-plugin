@@ -215,7 +215,8 @@ async function sessionStart() {
   }
 
   if (next.ok) {
-    const rows = Array.isArray(next.data?.items) ? next.data.items.filter((row) => isMap(row) && typeof row.id === 'string') : []
+    // An id is printed as it came, so it must be an id and nothing else.
+    const rows = Array.isArray(next.data?.items) ? next.data.items.filter((row) => isMap(row) && typeof row.id === 'string' && ID.test(row.id)) : []
     if (rows.length === 0) lines.push('- Nothing is waiting to be claimed.')
     for (const row of rows.slice(0, SHOWN)) {
       const facts = [row.priority, row.status].filter((fact) => typeof fact === 'string').map((fact) => sanitizeBoardText(fact, 40)).join(', ')
@@ -230,7 +231,7 @@ async function sessionStart() {
       lines.push(`- ${plural(count, 'unread notification')}. Read them with the inbox tool before you start:`)
       for (const row of rows.slice(0, SHOWN)) {
         const text = sanitizeBoardText(row.untrusted_text?.title ?? row.untrusted_text?.message ?? row.title ?? '', 120)
-        lines.push(`  - ${text || '(no title)'}${typeof row.itemId === 'string' ? ` (item ${row.itemId})` : ''}`)
+        lines.push(`  - ${text || '(no title)'}${typeof row.itemId === 'string' && ID.test(row.itemId) ? ` (item ${row.itemId})` : ''}`)
       }
     }
   }
