@@ -58,6 +58,7 @@ function checkout(text, { commit = false } = {}) {
 /** A stand-in MCP endpoint: records every call and answers from `answers[toolName]`. */
 async function board(answers = {}) {
   const calls = []
+  const table = new Map(Object.entries(answers))
   const server = createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => { body += chunk })
@@ -65,7 +66,9 @@ async function board(answers = {}) {
       const message = JSON.parse(body)
       const name = message.params?.name
       calls.push({ name, args: message.params?.arguments, auth: req.headers.authorization, agent: req.headers['user-agent'], method: message.method })
-      const answer = typeof answers[name] === 'function' ? answers[name](message.params?.arguments) : answers[name]
+      // Looked up in a Map, so a tool name from the request can only reach an answer the test gave.
+      const entry = table.get(name)
+      const answer = typeof entry === 'function' ? entry(message.params?.arguments) : entry
       if (answer?.status) { res.writeHead(answer.status).end('{}'); return }
       if (answer?.hang) return
       res.writeHead(200, { 'content-type': 'application/json' })
