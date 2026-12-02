@@ -120,7 +120,8 @@ function logOf(value, root, errors, fallback) {
 }
 
 export const DEFAULT_HEARTBEAT_MINUTES = 10
-export const DEFAULT_LEASE_MINUTES = 30
+// The board's own default: a renewal that asked for less would not shorten a lease, only fail to extend it.
+export const DEFAULT_LEASE_MINUTES = 120
 export const MAX_LEASE_MINUTES = 240
 const SESSION = /^[\w .:/#@-]{1,80}$/
 
