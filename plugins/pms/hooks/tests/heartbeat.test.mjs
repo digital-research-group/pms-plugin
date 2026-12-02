@@ -168,7 +168,7 @@ test('notes a claim, stays quiet inside the interval, then renews every ten minu
     assert.equal(beat.stdout, '', 'a renewed lease must cost the agent no tokens')
     assert.equal(server.calls.length, 1)
     assert.deepEqual(server.calls[0], {
-      name: 'heartbeat', args: { itemIds: [CARD], leaseMinutes: 30 }, auth: `Bearer ${KEY}`, method: 'tools/call',
+      name: 'heartbeat', args: { itemIds: [CARD], leaseMinutes: 120 }, auth: `Bearer ${KEY}`, method: 'tools/call',
       agent: server.calls[0].agent,
     })
     assert.match(server.calls[0].agent, /^pms-plugin-hook\/\d+\.\d+\.\d+$/)
@@ -256,10 +256,12 @@ test('a board that is down costs one try per two minutes, and warns once when th
     await run('post-tool', root, bash, { at: T0 + 12 * MINUTE })
     assert.equal(server.calls.length, 2)
 
-    const warned = await run('post-tool', root, bash, { at: T0 + 23 * MINUTE })
+    // The lease is two hours: a failure early in it is retried quietly.
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 23 * MINUTE })).stdout, '', 'warned with most of the lease left')
+    const warned = await run('post-tool', root, bash, { at: T0 + 113 * MINUTE })
     assert.match(context(warned), /could not renew your claims \(the board answered 500\)/)
     assert.match(context(warned), new RegExp(CARD))
-    assert.equal((await run('post-tool', root, bash, { at: T0 + 26 * MINUTE })).stdout, '', 'warned twice')
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 116 * MINUTE })).stdout, '', 'warned twice')
     assert.doesNotMatch(warned.stdout, new RegExp(KEY))
   } finally { await server.close() }
 })
@@ -462,14 +464,16 @@ test('the claims block has safe defaults, and a mistake in it never switches boa
   }
   const plain = load([])
   assert.equal(plain.state, 'ok')
-  assert.deepEqual(plain.config.claims, { session: 'B/harness', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 30 })
+  assert.deepEqual(plain.config.claims, { session: 'B/harness', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 120 })
   const tuned = load(['  heartbeat_minutes: 5', '  lease_minutes: 60', '  url: https://pm.example.com/mcp'])
   assert.deepEqual(tuned.config.claims, { session: 'B/harness', url: 'https://pm.example.com/mcp', heartbeat: true, heartbeatMs: 5 * MINUTE, leaseMinutes: 60 })
   const wrong = load(['  heartbeat_minutes: 25', '  lease_minutes: 999', '  colour: blue'])
   assert.equal(wrong.state, 'ok')
-  assert.equal(wrong.config.claims.leaseMinutes, 30)
-  assert.equal(wrong.config.claims.heartbeatMs, 15 * MINUTE)
-  assert.equal(wrong.warnings.length, 3)
+  assert.equal(wrong.config.claims.leaseMinutes, 120)
+  assert.equal(wrong.config.claims.heartbeatMs, 25 * MINUTE)
+  assert.equal(wrong.warnings.length, 2)
+  const tight = load(['  heartbeat_minutes: 25', '  lease_minutes: 30'])
+  assert.equal(tight.config.claims.heartbeatMs, 15 * MINUTE, 'a beat must land at least twice per lease')
 })
 
 // ---- One key per Claude account, and the cloud ------------------------------------------------
@@ -559,6 +563,6 @@ test('envConfig builds the cloud config from the environment, with the usual cla
   const built = envConfig({ PMS_BOARD_ID: BOARD, PMS_BOARD_NAME: ' Acme Web ', PMS_CLAIM_SESSION: 'cloud/a' })
   assert.deepEqual(built.board, { name: 'Acme Web', id: BOARD, url: '', owner: 'the board owner' })
   assert.equal(built.connector, 'auto')
-  assert.deepEqual(built.claims, { session: 'cloud/a', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 30 })
+  assert.deepEqual(built.claims, { session: 'cloud/a', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 120 })
   assert.equal(envConfig({ PMS_BOARD_ID: BOARD }).board.name, 'the board')
 })

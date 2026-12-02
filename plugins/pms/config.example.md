@@ -70,7 +70,7 @@ claims:
   # Renew every lease this session holds this often while the agent works.
   heartbeat_minutes: 10
   # How long each renewal keeps a card. At least twice heartbeat_minutes, at most 240.
-  lease_minutes: 30
+  lease_minutes: 120
   # Set false to switch the heartbeat off here without removing the key.
   heartbeat: true
 

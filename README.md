@@ -101,7 +101,7 @@ The hooks do not:
 ## Lease heartbeat for claimed cards
 
 On a board where several agents work at once, an agent takes a card with `claim_item`.
-The claim carries a lease of 30 minutes. While the lease is alive the board shows the
+The claim carries a lease of two hours, and every `set_status` renews it. While the lease is alive the board shows the
 card as "Working now"; when it runs out the card shows as "Stale" and anyone may take it
 over. The `pm-heartbeat` hook keeps the lease alive while the agent works, so the agent
 never spends a board call on it.
