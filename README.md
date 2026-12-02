@@ -123,6 +123,35 @@ the connection itself.
 3. Optional: add a `claims` block to `.pm-sync.local.md` (see `config.example.md`) to
    set the session label the agent claims with.
 
+**Several Claude accounts on one machine.** Each account has its own board connection, so
+each needs its own hook key. Create a key on each connection, and store each one with the
+account's sign-in email:
+
+```bash
+node "$CLAUDE_PLUGIN_ROOT/hooks/install.mjs" --hook-key --as you@example.com
+```
+
+A session uses the key of the account it is signed in as (the client reports it; set
+`PMS_HOOK_ACCOUNT` to name it yourself). An account with no key of its own uses the one
+stored without `--as`, so on a shared machine store every key with `--as`. A card is
+renewed only by the account that claimed it: a second account working in the same
+checkout neither renews nor drops the first account's cards.
+
+**Cloud sessions.** A cloud checkout has no keychain and no personal config file, so the
+environment stands in. Set these as secrets of the cloud environment, and install the
+plugin there:
+
+| Variable | Value |
+| --- | --- |
+| `PMS_HOOK_KEY` | The hook key of the connection that account uses. |
+| `PMS_HOOK_KEY_HOST` | The board's host, for example `pm.digitalresearchgroup.com`. The key is sent nowhere else. |
+| `PMS_BOARD_ID` | The board the session works from. |
+| `PMS_BOARD_NAME`, `PMS_CLAIM_SESSION` | Optional: the board's name and the session label to claim with. |
+
+The environment is read only when the checkout has no `.pm-sync.local.md`, and only
+together with `PMS_HOOK_KEY`. Each account's environment holds its own key, so accounts
+can work at the same time.
+
 | Hook | Called when | What it does |
 | --- | --- | --- |
 | `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the cards this connection holds, the next three cards to claim and its unread notifications. |

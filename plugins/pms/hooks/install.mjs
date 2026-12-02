@@ -26,7 +26,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseYamlSubset } from './lib/yaml.mjs'
 import { resolveUrl, safeUrl } from './lib/board-client.mjs'
-import { removeHookKey, storeHookKey } from './lib/keychain.mjs'
+import { BAD_PROFILE, profileOf, removeHookKey, storeHookKey } from './lib/keychain.mjs'
 
 const SKILL_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TEMPLATE = join(SKILL_DIR, 'settings.hooks.json')
@@ -42,7 +42,7 @@ const CONFIG_FILE = '.pm-sync.local.md'
 
 const USAGE = `usage: node hooks/install.mjs [--client claude-code|codex|grok] [--settings <path>] [--scope project|user] [--uninstall] [--dry-run] [--replace-legacy]
        node hooks/install.mjs --config-json <file> [--client <name>] [--active-lane <name>] [--force] [--dry-run]
-       node hooks/install.mjs --hook-key | --remove-hook-key [--url <mcp address>]
+       node hooks/install.mjs --hook-key | --remove-hook-key [--as <account>] [--url <mcp address>]
 
   --client <name>     claude-code (default) or grok: .claude/settings.json; codex: .codex/hooks.json
   --settings <path>   the settings file to merge into
@@ -61,6 +61,8 @@ const USAGE = `usage: node hooks/install.mjs [--client claude-code|codex|grok] [
                       renew this agent's leases. The keychain tool asks for the key; never pass it
                       as an argument and never paste it into a chat with the agent
   --remove-hook-key   remove the stored hook key
+  --as <account>      the Claude account the key belongs to (its sign-in email), when several
+                      accounts share this machine: each has its own connection and its own key
   --url <address>     the board's MCP address the key belongs to (default: the plugin's)`
 
 function fail(message, code) {
@@ -72,7 +74,7 @@ function parseArgs(argv) {
   const options = {
     settings: null, scope: 'project', uninstall: false, dryRun: false, replaceLegacy: false,
     client: 'claude-code', clientGiven: false, configJson: null, activeLane: null, force: false,
-    hookKey: false, removeHookKey: false, url: null,
+    hookKey: false, removeHookKey: false, url: null, as: '',
   }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -95,6 +97,11 @@ function parseArgs(argv) {
     } else if (arg === '--url') {
       options.url = argv[index += 1]
       if (!options.url) fail(`--url needs an address\n\n${USAGE}`, 2)
+    } else if (arg === '--as') {
+      const given = argv[index += 1]
+      if (!given) fail(`--as needs an account name\n\n${USAGE}`, 2)
+      options.as = profileOf({ PMS_HOOK_ACCOUNT: given })
+      if (!options.as) fail(`--as: ${BAD_PROFILE}. Nothing was changed.`, 2)
     } else if (arg === '--hook-key') options.hookKey = true
     else if (arg === '--remove-hook-key') options.removeHookKey = true
     else if (arg === '--force') options.force = true
@@ -312,17 +319,17 @@ if (options.hookKey || options.removeHookKey) {
   const url = options.url ? safeUrl(options.url) : resolveUrl({ env: process.env })
   if (!url) fail('--url must be an https address (http only for localhost). Nothing was changed.', 2)
   if (options.removeHookKey) {
-    const removed = removeHookKey({ url })
-    say(removed.ok ? `Hook key ${removed.message}. The heartbeat hook is now off for that address.` : `Could not remove the hook key: ${removed.message}.`)
+    const removed = removeHookKey({ url, profile: options.as })
+    say(removed.ok ? `Hook key ${removed.message}. The heartbeat hook is now off for ${options.as ? 'that account' : 'that address'}.` : `Could not remove the hook key: ${removed.message}.`)
     process.exit(removed.ok ? 0 : 1)
   }
   if (!process.stdin.isTTY) {
     fail('Run this in a terminal of your own: the keychain asks for the key, and it must not pass through an agent or a pipe. Nothing was changed.', 1)
   }
-  say(`Storing the hook key for ${new URL(url).host}. Create one in the PMS under Admin, MCP agents, your connection, Hook key.`)
+  say(`Storing the hook key for ${new URL(url).host}${options.as ? `, account ${options.as}` : ''}. Create one in the PMS under Admin, MCP agents, your connection, Hook key.`)
   say('Paste the key at the prompt below (the keychain may ask twice). It is not shown and not kept anywhere else.')
-  const stored = storeHookKey({ url })
-  say(stored.ok ? `Hook key ${stored.message}. New sessions will renew their leases; remove it with --remove-hook-key.` : `Nothing was stored: ${stored.message}.`)
+  const stored = storeHookKey({ url, profile: options.as })
+  say(stored.ok ? `Hook key ${stored.message}. New sessions will renew their leases; remove it with --remove-hook-key${options.as ? ` --as ${options.as}` : ''}.` : `Nothing was stored: ${stored.message}.`)
   process.exit(stored.ok ? 0 : 1)
 }
 

@@ -474,3 +474,17 @@ test('--config-json --dry-run prints the config and writes nothing', () => {
   assert.match(result.stdout, /enabled: true/)
   assert.equal(existsSync(result.target), false)
 })
+
+test('--as names the account a hook key belongs to, and refuses a missing or unsafe name before the keychain is touched', () => {
+  const file = settingsFile({})
+  const missing = install(file, ['--hook-key', '--as'])
+  assert.equal(missing.code, 2)
+  assert.match(missing.stderr + missing.stdout, /--as needs an account name/)
+  const unsafe = install(file, ['--hook-key', '--as', 'not a name!'])
+  assert.equal(unsafe.code, 2)
+  assert.match(unsafe.stderr + unsafe.stdout, /account name may use/)
+  // A good name gets as far as the terminal check: the test has no terminal, so nothing is stored.
+  const piped = install(file, ['--hook-key', '--as', 'Agent001@Example.com'])
+  assert.equal(piped.code, 1)
+  assert.match(piped.stderr + piped.stdout, /terminal of your own/)
+})
