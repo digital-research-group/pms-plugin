@@ -65,7 +65,7 @@ enforce:
 # The heartbeat needs a hook key in the system keychain (README, "Lease heartbeat for
 # claimed cards"); without one it does nothing. Delete the block if you do not use claims.
 claims:
-  # The session label the agent claims cards with. It shows on the card.
+  # The session label the agent claims cards with. It shows on the card. No spaces, 40 characters at most.
   session: YOUR-ACCOUNT/your-team
   # Renew every lease this session holds this often while the agent works.
   heartbeat_minutes: 10

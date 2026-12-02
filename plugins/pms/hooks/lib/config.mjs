@@ -123,7 +123,8 @@ export const DEFAULT_HEARTBEAT_MINUTES = 10
 // The board's own default: a renewal that asked for less would not shorten a lease, only fail to extend it.
 export const DEFAULT_LEASE_MINUTES = 120
 export const MAX_LEASE_MINUTES = 240
-const SESSION = /^[\w .:/#@-]{1,80}$/
+// The board's own rule for a session label: other agents are shown it, so it has no spaces and stays short.
+const SESSION = /^[\w.:/#@-]{1,40}$/
 
 /**
  * The optional `claims` block: how the heartbeat hook keeps this session's leases alive.
@@ -144,7 +145,7 @@ function claimsOf(value, warnings) {
   let session = null
   if (typeof claims.session === 'string' && claims.session.trim() !== '') {
     if (SESSION.test(claims.session.trim())) session = claims.session.trim()
-    else warnings.push('claims.session may use letters, digits, spaces and . : / # @ - _ only, up to 80 characters (ignored)')
+    else warnings.push('claims.session may use letters, digits and . : / # @ - _ only, no spaces, up to 40 characters (ignored)')
   }
   let url = null
   if (typeof claims.url === 'string' && claims.url.trim() !== '') url = claims.url.trim()
