@@ -566,3 +566,14 @@ test('envConfig builds the cloud config from the environment, with the usual cla
   assert.deepEqual(built.claims, { session: 'cloud/a', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 120 })
   assert.equal(envConfig({ PMS_BOARD_ID: BOARD }).board.name, 'the board')
 })
+
+test('a session label follows the board\'s rule: no spaces, forty characters at most', () => {
+  const root = checkout(config(null).replace('  session: B/harness', '  session: MA Claude B'))
+  const spaced = loadConfig({ root })
+  assert.equal(spaced.state, 'ok', 'a bad label must not switch board sync off')
+  assert.equal(spaced.config.claims.session, null)
+  assert.match(spaced.warnings.join('\n'), /no spaces/)
+  const long = loadConfig({ root: checkout(config(null).replace('B/harness', 'x'.repeat(41))) })
+  assert.equal(long.config.claims.session, null)
+  assert.equal(loadConfig({ root: checkout(config(null).replace('B/harness', 'money-team/builder#2')) }).config.claims.session, 'money-team/builder#2')
+})
