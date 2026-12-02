@@ -7,8 +7,8 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { callTool, DEFAULT_MCP_URL, resolveUrl, safeUrl } from '../lib/board-client.mjs'
-import { loadConfig } from '../lib/config.mjs'
-import { accountFor, KEYCHAIN_SERVICE, looksLikeHookKey, readHookKey, removeHookKey, storeHookKey } from '../lib/keychain.mjs'
+import { envConfig, loadConfig } from '../lib/config.mjs'
+import { accountFor, KEYCHAIN_SERVICE, looksLikeHookKey, profileOf, readHookKey, removeHookKey, storeHookKey } from '../lib/keychain.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'pm-heartbeat.mjs')
 const BOARD = '5e1f0c2a-7b3d-4c8e-9a10-2f4b6d8e0a11'
@@ -470,4 +470,95 @@ test('the claims block has safe defaults, and a mistake in it never switches boa
   assert.equal(wrong.config.claims.leaseMinutes, 30)
   assert.equal(wrong.config.claims.heartbeatMs, 15 * MINUTE)
   assert.equal(wrong.warnings.length, 3)
+})
+
+// ---- One key per Claude account, and the cloud ------------------------------------------------
+
+test('profileOf names the signed-in account, lower case, and takes only a safe name', () => {
+  assert.equal(profileOf({ CLAUDE_CODE_USER_EMAIL: 'Agent001@Example.com' }), 'agent001@example.com')
+  assert.equal(profileOf({ PMS_HOOK_ACCOUNT: 'team-b', CLAUDE_CODE_USER_EMAIL: 'a@example.com' }), 'team-b', 'the explicit name wins')
+  assert.equal(profileOf({}), '')
+  assert.equal(profileOf({ CLAUDE_CODE_USER_EMAIL: 'a b;rm -rf' }), '')
+  assert.equal(profileOf({ CLAUDE_CODE_USER_EMAIL: 'x'.repeat(81) }), '')
+})
+
+test('readHookKey reads the account\'s own keychain entry, and the shared one only when the account has none', () => {
+  const url = 'https://pm.example.com/mcp'
+  const OTHER_KEY = `pmhk_${'z'.repeat(43)}_zzz999`
+  const asked = []
+  const store = { 'pm.example.com': KEY, 'pm.example.com/b@example.com': OTHER_KEY }
+  const exec = (command, args) => {
+    const account = args[args.indexOf('-a') + 1]
+    asked.push(account)
+    if (!store[account]) throw new Error('not found')
+    return store[account]
+  }
+  assert.equal(readHookKey({ url, env: {}, platform: 'darwin', exec, profile: 'b@example.com' }), OTHER_KEY)
+  assert.deepEqual(asked, ['pm.example.com/b@example.com'], 'the shared entry was read although the account has its own')
+  assert.equal(readHookKey({ url, env: {}, platform: 'darwin', exec, profile: 'c@example.com' }), KEY)
+  assert.equal(readHookKey({ url, env: {}, platform: 'darwin', exec }), KEY)
+  const linux = (command, args) => (args.at(-1) === 'pm.example.com/b@example.com' ? OTHER_KEY : '')
+  assert.equal(readHookKey({ url, env: {}, platform: 'linux', exec: linux, profile: 'b@example.com' }), OTHER_KEY)
+})
+
+test('storeHookKey and removeHookKey file a named account\'s key under its own entry', () => {
+  const url = 'https://pm.example.com/mcp'
+  const spawned = []
+  const spawn = (command, args) => { spawned.push(args); return { status: 0 } }
+  const exec = (command, args) => { if (args[args.indexOf('-a') + 1] !== 'pm.example.com/b@example.com') throw new Error('not found'); return KEY }
+  const stored = storeHookKey({ url, env: {}, platform: 'darwin', spawn, exec, profile: 'b@example.com' })
+  assert.deepEqual(stored, { ok: true, message: 'stored in the keychain for pm.example.com, account b@example.com' })
+  assert.equal(spawned[0][spawned[0].indexOf('-a') + 1], 'pm.example.com/b@example.com')
+  assert.equal(storeHookKey({ url, platform: 'darwin', spawn, exec, profile: 'not a name!' }).ok, false)
+  assert.equal(spawned.length, 1, 'a bad account name reached the keychain tool')
+  spawned.length = 0
+  assert.equal(removeHookKey({ url, platform: 'darwin', spawn, profile: 'b@example.com' }).ok, true)
+  assert.equal(spawned[0][spawned[0].indexOf('-a') + 1], 'pm.example.com/b@example.com')
+})
+
+test('a second account in the same checkout neither renews nor loses the first account\'s cards', async () => {
+  const server = await board({ heartbeat: (args) => ({ ok: true, renewed: args.itemIds.length, leaseUntil: '2026-12-01T09:50:00.000Z' }) })
+  const root = checkout(config(server.url))
+  const as = (email) => ({ env: { CLAUDE_CODE_USER_EMAIL: email } })
+  try {
+    await run('post-tool', root, claimed(CARD), as('a@example.com'))
+    await run('post-tool', root, claimed(OTHER), { ...as('b@example.com'), at: T0 + MINUTE })
+
+    const second = await run('user-prompt', root, {}, { ...as('b@example.com'), at: T0 + 12 * MINUTE })
+    assert.equal(second.stdout, '')
+    assert.deepEqual(server.calls.map((call) => call.args.itemIds), [[OTHER]], 'account B renewed account A\'s card')
+
+    await run('user-prompt', root, {}, { ...as('a@example.com'), at: T0 + 13 * MINUTE })
+    assert.deepEqual(server.calls.map((call) => call.args.itemIds), [[OTHER], [CARD]], 'account A\'s card was dropped or not renewed')
+  } finally { await server.close() }
+})
+
+test('in a cloud checkout with no config file, the environment alone turns the heartbeat on', async () => {
+  const server = await board({ heartbeat: { ok: true, renewed: 1, leaseUntil: '2026-12-01T09:40:00.000Z' } })
+  const root = checkout(null)
+  const host = new URL(server.url).host
+  const cloud = { key: null, env: { PMS_HOOK_KEY: KEY, PMS_HOOK_KEY_HOST: host, PMS_BOARD_ID: BOARD, CLAUDE_PLUGIN_OPTION_MCP_URL: server.url } }
+  try {
+    await run('post-tool', root, claimed(), cloud)
+    assert.equal((await run('user-prompt', root, {}, { ...cloud, at: T0 + 10 * MINUTE })).stdout, '')
+    assert.deepEqual(server.calls.map((call) => [call.name, call.args.itemIds, call.auth]), [['heartbeat', [CARD], `Bearer ${KEY}`]])
+
+    // Not without a board id, and not with a board id that is not an id.
+    const bare = checkout(null)
+    for (const env of [{ ...cloud.env, PMS_BOARD_ID: '' }, { ...cloud.env, PMS_BOARD_ID: 'everything' }]) {
+      await run('post-tool', bare, claimed(), { key: null, env })
+      await run('user-prompt', bare, {}, { key: null, env, at: T0 + 10 * MINUTE })
+    }
+    assert.equal(server.calls.length, 1, 'the heartbeat ran without a valid PMS_BOARD_ID')
+  } finally { await server.close() }
+})
+
+test('envConfig builds the cloud config from the environment, with the usual claims defaults', () => {
+  assert.equal(envConfig({}), null)
+  assert.equal(envConfig({ PMS_BOARD_ID: 'nope' }), null)
+  const built = envConfig({ PMS_BOARD_ID: BOARD, PMS_BOARD_NAME: ' Acme Web ', PMS_CLAIM_SESSION: 'cloud/a' })
+  assert.deepEqual(built.board, { name: 'Acme Web', id: BOARD, url: '', owner: 'the board owner' })
+  assert.equal(built.connector, 'auto')
+  assert.deepEqual(built.claims, { session: 'cloud/a', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 30 })
+  assert.equal(envConfig({ PMS_BOARD_ID: BOARD }).board.name, 'the board')
 })

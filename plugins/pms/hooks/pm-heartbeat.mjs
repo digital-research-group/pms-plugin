@@ -20,9 +20,9 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { callTool, resolveUrl } from './lib/board-client.mjs'
 import { contextOutput, detectClient, looksFailed, normalizeInput } from './lib/client.mjs'
-import { DEFAULT_CONFIG_RELATIVE, loadConfig, NEUTRAL_CONFIG_RELATIVE } from './lib/config.mjs'
+import { DEFAULT_CONFIG_RELATIVE, envConfig, loadConfig, NEUTRAL_CONFIG_RELATIVE } from './lib/config.mjs'
 import { connectorCall } from './lib/connector.mjs'
-import { readHookKey } from './lib/keychain.mjs'
+import { looksLikeHookKey, profileOf, readHookKey } from './lib/keychain.mjs'
 import { loadState, localStateFilePath, payloads, sanitizeBoardText, saveState, stateFilePath } from './lib/mirror.mjs'
 import { cachedTrust, configNearby, configTrust, repoInfo, rootKey } from './lib/repo.mjs'
 
@@ -68,7 +68,7 @@ const cwd = input.cwd || env.CLAUDE_PROJECT_DIR || env.GROK_WORKSPACE_ROOT || pr
 
 function gate() {
   const override = typeof env.PM_SYNC_CONFIG === 'string' && env.PM_SYNC_CONFIG.trim() !== ''
-  if (!override && !configNearby(cwd, [NEUTRAL_CONFIG_RELATIVE, DEFAULT_CONFIG_RELATIVE])) return null
+  if (!override && !configNearby(cwd, [NEUTRAL_CONFIG_RELATIVE, DEFAULT_CONFIG_RELATIVE])) return cloudGate()
   const repo = repoInfo(cwd)
   const loaded = loadConfig({ root: repo.root, env })
   if (loaded.state !== 'ok') return null
@@ -77,6 +77,18 @@ function gate() {
   if (cachedTrust(repo, loaded.path, () => configTrust(repo.root, loaded.path)) !== 'personal') return null
   if (!loaded.config.claims.heartbeat) return null
   return { repo, config: loaded.config }
+}
+
+/**
+ * A checkout with no config file (a cloud session's fresh clone): the environment stands
+ * in, and only together with an environment key, which is bound to its own host. A
+ * machine with a keychain key and no config file stays silent, as before.
+ */
+function cloudGate() {
+  if (!looksLikeHookKey(env.PMS_HOOK_KEY)) return null
+  const config = envConfig(env)
+  const repo = repoInfo(cwd)
+  return config && repo.gitDir ? { repo, config } : null
 }
 
 const gated = gate()
@@ -92,11 +104,17 @@ const state = (() => {
 })()
 const save = () => saveState(file, state)
 const iso = (at = now) => new Date(at).toISOString()
-const held = () => Object.keys(state.claims).filter((id) => ID.test(id))
+// Several Claude accounts can use one checkout, each with its own connection and key. A
+// claim is noted with the account that made it, and only that account's sessions renew it.
+const profile = profileOf(env)
+// Each account keeps its own beat clock too: one account's renewal says nothing about another's leases.
+if (profile && !isMap(state.beats)) state.beats = {}
+const tick = profile ? (isMap(state.beats[profile]) ? state.beats[profile] : (state.beats[profile] = {})) : state
+const held = () => Object.keys(state.claims).filter((id) => ID.test(id) && (state.claims[id]?.account ?? '') === profile)
 const nameOf = (id) => state.claims[id]?.name || '(name not recorded)'
 const label = (id) => `"${nameOf(id)}" (${id})`
 let keyCache
-const key = () => (keyCache === undefined ? (keyCache = readHookKey({ url, env })) : keyCache)
+const key = () => (keyCache === undefined ? (keyCache = readHookKey({ url, env, profile })) : keyCache)
 const call = (name, args) => callTool({ url, key: key(), name, args, version: pluginVersion() })
 
 // ---- What the agent's own board calls did ------------------------------------------------
@@ -112,12 +130,13 @@ function recordAgentCall() {
     state.claims[itemId] = {
       ...state.claims[itemId],
       session: sanitizeBoardText(String(made.args.session ?? ''), 80),
+      account: profile,
       leaseUntil: typeof reply.leaseUntil === 'string' ? reply.leaseUntil : null,
       at: iso(),
     }
     // The claim just set a fresh lease, so the next beat is a full interval away.
-    state.beatAt = iso()
-    state.beatOkAt = iso()
+    tick.beatAt = iso()
+    tick.beatOkAt = iso()
     return true
   }
   if (made.action === 'release_item' && itemId && reply.ok === true && state.claims[itemId]) {
@@ -150,17 +169,17 @@ const lostNotice = (ids) => [
 async function beat() {
   const ids = held()
   if (ids.length === 0) return ''
-  if (now - Date.parse(state.beatAt ?? '') < config.claims.heartbeatMs) return ''
+  if (now - Date.parse(tick.beatAt ?? '') < config.claims.heartbeatMs) return ''
   if (!key()) return ''
   const result = await call('heartbeat', { itemIds: ids.slice(0, 50), leaseMinutes: config.claims.leaseMinutes })
   if (!result.ok) {
     // Try again soon, not on every tool call.
-    state.beatAt = iso(now - config.claims.heartbeatMs + RETRY_MS)
-    state.lastFailure = result.reason
-    const since = Date.parse(state.beatOkAt ?? '') || now
+    tick.beatAt = iso(now - config.claims.heartbeatMs + RETRY_MS)
+    tick.lastFailure = result.reason
+    const since = Date.parse(tick.beatOkAt ?? '') || now
     const atRisk = now - since > config.claims.leaseMinutes * 60 * 1000 - DANGER_MARGIN_MS
-    if (!atRisk || state.failureNotedAt === state.beatOkAt) { save(); return '' }
-    state.failureNotedAt = state.beatOkAt ?? null
+    if (!atRisk || tick.failureNotedAt === tick.beatOkAt) { save(); return '' }
+    tick.failureNotedAt = tick.beatOkAt ?? null
     save()
     return `The lease heartbeat could not renew your claims (${result.reason}), and the leases are close to running out. Call the board connector's heartbeat tool yourself with itemIds ${JSON.stringify(ids)}.`
   }
@@ -169,7 +188,7 @@ async function beat() {
   for (const id of lost) delete state.claims[id]
   const leaseUntil = typeof result.data?.leaseUntil === 'string' ? result.data.leaseUntil : null
   if (leaseUntil) for (const id of held()) state.claims[id].leaseUntil = leaseUntil
-  Object.assign(state, { beatAt: iso(), beatOkAt: iso(), lastFailure: null, failureNotedAt: null })
+  Object.assign(tick, { beatAt: iso(), beatOkAt: iso(), lastFailure: null, failureNotedAt: null })
   save()
   return notice
 }
@@ -257,9 +276,9 @@ function stopNote() {
 
 /** A notice a Stop could not deliver, joined to this one. Grok ignores passive output, so it keeps waiting there. */
 function withPending(notice) {
-  if (client === 'grok' || typeof state.pendingNotice !== 'string') return notice
-  const all = [state.pendingNotice, notice].filter(Boolean).join('\n\n')
-  delete state.pendingNotice
+  if (client === 'grok' || typeof tick.pendingNotice !== 'string') return notice
+  const all = [tick.pendingNotice, notice].filter(Boolean).join('\n\n')
+  delete tick.pendingNotice
   save()
   return all
 }
@@ -286,7 +305,7 @@ async function main() {
     if (input.stopHookActive) return
     // Stop cannot hand the agent text without blocking it, so a notice waits for the next turn.
     const notice = await beat()
-    if (notice) { state.pendingNotice = notice; save() }
+    if (notice) { tick.pendingNotice = notice; save() }
     emit(stopNote())
   }
 }

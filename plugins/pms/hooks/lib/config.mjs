@@ -248,3 +248,21 @@ export function loadConfig({ root, env = {} } = {}) {
     state: built.config ? 'ok' : 'invalid',
   }
 }
+
+/**
+ * The heartbeat's config in a checkout with no config file, from the environment: a cloud
+ * session has a fresh clone and no personal file. PMS_BOARD_ID turns it on; PMS_BOARD_NAME
+ * and PMS_CLAIM_SESSION are optional. Null without a valid board id. The caller decides
+ * when the environment may stand in for a file (pm-heartbeat.mjs: only with an environment key).
+ */
+export function envConfig(env = {}) {
+  const id = typeof env.PMS_BOARD_ID === 'string' ? env.PMS_BOARD_ID.trim().toLowerCase() : ''
+  if (!ENV_ID.test(id)) return null
+  const name = typeof env.PMS_BOARD_NAME === 'string' ? env.PMS_BOARD_NAME.replace(/[^\x20-\x7e]/g, ' ').trim().slice(0, 80) : ''
+  return {
+    board: { name: name || 'the board', id, url: '', owner: 'the board owner' },
+    connector: 'auto',
+    claims: claimsOf({ session: env.PMS_CLAIM_SESSION }, []),
+  }
+}
+const ENV_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/

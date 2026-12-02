@@ -82,6 +82,9 @@ Tell them the three steps, then stop:
 1. In the PMS: Admin, MCP agents, their connection, **Create hook key**. Copy it once.
 2. In their own terminal: `node "<plugin root>/hooks/install.mjs" --hook-key`, with the
    real path from `echo "$CLAUDE_PLUGIN_ROOT"`. The keychain asks for the key.
+   If several Claude accounts share the machine, each stores its own connection's key
+   with `--as <that account's sign-in email>`. In a cloud environment the key is the
+   `PMS_HOOK_KEY` secret instead (README, "Cloud sessions").
 3. Optional: a `claims` block in `.pm-sync.local.md` with their `session` label
    (`config.example.md` shows it). You may add that block for them.
 
