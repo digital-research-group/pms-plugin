@@ -5,6 +5,11 @@
 // replaying with the ORIGINAL requestId is a no-op when the first attempt really landed.
 // A corrupt line is skipped, never fatal, and the file is capped so a long outage cannot
 // grow it without bound.
+//
+// Two rules for the board's agent routine. A claim token is never written here: it is taken
+// out of the arguments, and the entry says only that the write needs one (byClaim) and,
+// when it can be told, which card it was for (card). And a write for a card this session
+// no longer holds, or was asked to hand back, is dropped, never replayed (dropForCards).
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -13,11 +18,25 @@ export const OUTBOX_LIMIT = 50
 
 const isMap = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
-/** Key-sorted JSON with every requestId removed: the same write compares equal across retries. */
+/** A write's arguments without any claim token, in either tool layout. */
+export function withoutClaim(args) {
+  if (!isMap(args)) return args
+  const { claim: _claim, ...rest } = args
+  return isMap(rest.arguments) ? { ...rest, arguments: withoutClaim(rest.arguments) } : rest
+}
+
+/** The card a write names (an item id, or a card key), in either tool layout, or null. */
+export function cardOfWrite(args) {
+  if (!isMap(args)) return null
+  for (const name of ['itemId', 'card']) if (typeof args[name] === 'string' && args[name]) return args[name]
+  return isMap(args.arguments) ? cardOfWrite(args.arguments) : null
+}
+
+/** Key-sorted JSON with every requestId and claim token removed: the same write compares equal across retries. */
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
   if (!isMap(value)) return JSON.stringify(value ?? null)
-  return `{${Object.keys(value).filter((key) => key !== 'requestId').sort()
+  return `{${Object.keys(value).filter((key) => key !== 'requestId' && key !== 'claim').sort()
     .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
 }
 
@@ -57,7 +76,8 @@ function writeOutbox(root, entries) {
 /** Queue a failed write once. Returns how many of the oldest entries the cap dropped. */
 export function queueWrite(root, entry) {
   const entries = readOutbox(root)
-  if (!entries.some((queued) => sameWrite(queued, entry))) entries.push(entry)
+  const safe = { ...entry, arguments: withoutClaim(entry.arguments) }
+  if (!entries.some((queued) => sameWrite(queued, safe))) entries.push(safe)
   const dropped = Math.max(0, entries.length - OUTBOX_LIMIT)
   writeOutbox(root, entries.slice(dropped))
   return { dropped }
@@ -68,6 +88,26 @@ export function clearWrite(root, write) {
   const entries = readOutbox(root)
   if (entries.length === 0) return 0
   const kept = entries.filter((queued) => !sameWrite(queued, write))
+  if (kept.length !== entries.length) writeOutbox(root, kept)
+  return entries.length - kept.length
+}
+
+/**
+ * Drop every queued write for these cards (ids or keys, any case): the session lost them,
+ * or a person asked for them back, so replaying would write over someone else's work. A
+ * write that went by claim token and names no card cannot be told apart, so it goes too.
+ * Returns how many were dropped.
+ */
+export function dropForCards(root, cards) {
+  const wanted = new Set((Array.isArray(cards) ? cards : []).filter((card) => typeof card === 'string' && card).map((card) => card.toLowerCase()))
+  if (wanted.size === 0) return 0
+  const entries = readOutbox(root)
+  if (entries.length === 0) return 0
+  const named = (entry) => [entry.card, cardOfWrite(entry.arguments)].filter((card) => typeof card === 'string' && card).map((card) => card.toLowerCase())
+  const kept = entries.filter((entry) => {
+    const cards = named(entry)
+    return cards.length > 0 ? !cards.some((card) => wanted.has(card)) : entry.byClaim !== true
+  })
   if (kept.length !== entries.length) writeOutbox(root, kept)
   return entries.length - kept.length
 }
