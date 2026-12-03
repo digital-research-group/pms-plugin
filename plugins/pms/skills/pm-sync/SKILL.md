@@ -73,8 +73,9 @@ Do these in order, and stop at the first one that cannot be done.
 
 ## Lease heartbeat (optional, for boards that use claims)
 
-When agents take cards with `claim_item`, a hook can renew the leases so you never call
-`heartbeat` yourself. It needs a hook key that only the person can set up. Never ask for
+When agents take cards with `take_next` or `claim_item`, a hook watches the cards you
+hold and renews their leases where the board lets it. The board connector's instructions
+are the routine; the hook adds none. It needs a hook key that only the person can set up. Never ask for
 the key, never read it, and never run the storing command yourself: it refuses to run
 without a terminal of the person's own.
 
@@ -88,10 +89,12 @@ Tell them the three steps, then stop:
 3. Optional: a `claims` block in `.pm-sync.local.md` with their `session` label
    (`config.example.md` shows it). You may add that block for them.
 
-With a key stored, each session start shows the cards you hold, the next cards and your
-unread notifications. If a hook message says a card is no longer yours, stop work on it
-and say so. If it says the heartbeat is off or the key was refused, tell the person;
-until then call `heartbeat` yourself every 10 minutes for the cards you hold.
+With a key stored, each session start shows the cards you hold and your unread
+notifications. Act on a hook message at once:
+- A card is no longer yours: stop work on it and say so. Do not take it again.
+- A person asked for a card back: `release_item` now with a handoff note. Do not finish it.
+- The hook is not keeping a lease alive, or the heartbeat is off: tell the person, and
+  keep the lease alive with your `set_status` notes, at least hourly.
 
 ## Updates
 
@@ -123,7 +126,10 @@ restarting. A repository's `.pm-sync.local.md` is never touched by an update.
   they set a value, so a replay is safe as it is.
 - **A failed write changed nothing.** The hooks queue it in `.pm-sync/outbox.jsonl`. Redo
   it immediately as its own call with the same `requestId`, then confirm the card shows
-  the lane you intended. A successful replay clears it from the queue.
+  the lane you intended. A successful replay clears it from the queue. A rate limit is
+  the exception: wait the stated time, carry on with your work, and send it later. The
+  queue never holds a claim token (add your current one on replay), and a write for a
+  card you lost or were asked to hand back is dropped: never replay it.
 - **After a disconnect, reconcile first.** Session start (including resume and compact)
   asks for a `repo_context` call with the remote, branch, `since` cursor and the known
   card ids. If the answer has `nextPage`, call again with `page`; otherwise page with

@@ -8,7 +8,8 @@ Field-tested, in the order they tend to bite.
   whole thing, including the dashes.
 - **A failed board write changed nothing.** There is no partial write to inspect and
   nothing to reconcile: redo the call immediately, then confirm the card shows the lane
-  you intended. Treat a connector error as blocking, not as noise.
+  you intended. Treat a connector error as blocking, not as noise. A rate limit is the
+  exception: wait the time the board states, carry on, and send the write later.
 - **Area and Priority are dropdowns, and they reject unknown values.** The error lists
   the allowed ones. Read it and retry with one of those rather than guessing a synonym.
 - **Comments are capped.** A 10,000-character rejection was seen in the field, so split

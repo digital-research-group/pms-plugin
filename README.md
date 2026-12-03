@@ -78,7 +78,7 @@ behind. Claude makes every board call. In a repository without a personal
 | `PreToolUse` | Before `Edit`, `Write`, `MultiEdit` or `NotebookEdit` | Refuses an edit to a tracked file while this session has no card in the active lane, and says which card to move or create. Turn this off with `block_edits_without_active_card: false`. |
 | `PostToolUse` | After a board tool call | Records the result in the card mirror and resets the clocks on a write. Flags a card whose lane and Status disagree. Asks Claude to link a card that has just become active to the current branch. Warns when a card with open subtasks moves to review or done. Reports a card that someone else moved out of the active lane, and stops counting it as active. Follows `nextPage` until a full `repo_context` call is complete. |
 | `PostToolUse` | After `Edit`, `Write`, `MultiEdit`, `NotebookEdit` or `Bash` | Checks whether tracked files changed. Read-only shell commands (`ls`, `cat`, `rg`, `git status`, `git log` and similar) skip the check. If there is no active card, asks Claude to start one. If tracked work has gone on more than 8 minutes past the last board write (2 minutes after a test or build run), stops Claude until it records progress. After a successful `gh pr create`, `gh pr ready` or `gh pr merge`, asks Claude to move the card to the review lane, or record the merge, and link the PR. |
-| `PostToolUseFailure` | After a board tool call fails | Saves a failed write to `.pm-sync/outbox.jsonl` and asks Claude to retry it now. The same `requestId` makes sure a retried write is applied only once. |
+| `PostToolUseFailure` | After a board tool call fails | Saves a failed write to `.pm-sync/outbox.jsonl` (without any claim token) and asks Claude to retry it now. The same `requestId` makes sure a retried write is applied only once. A rate-limited call is the exception: Claude is told to wait the time the board stated and send it later. A queued write for a card the session lost, or was asked to hand back, is dropped and never replayed. |
 | `Stop` | Claude tries to finish its reply | If tracked work changed since the last board write, or a PR step has not been recorded, blocks once. Lists the changed files, the commits and the card's open subtasks. Asks Claude to move each card to the lane it is really in, add an evidence comment, check off the subtasks that are done, add subtasks for work that is left, and create cards for follow-ups. It does not block again until something else changes, so it cannot loop. |
 
 What counts as this session's active card: a card in the active lane that this checkout
@@ -100,14 +100,33 @@ The hooks do not:
 
 ## Lease heartbeat for claimed cards
 
-On a board where several agents work at once, an agent takes a card with `claim_item`.
-The claim carries a lease of two hours, and every `set_status` renews it. While the lease is alive the board shows the
-card as "Working now"; when it runs out the card shows as "Stale" and anyone may take it
-over. The `pm-heartbeat` hook keeps the lease alive while the agent works, so the agent
-never spends a board call on it.
+On a board where several agents work at once, an agent takes a card with `take_next`
+(or `claim_item` for a named one). The claim carries a lease of two hours, and every
+`set_status` renews it. While the lease is alive the board shows the card as "Working
+now"; when it runs out the card shows as "Stale" and anyone may take it over. The
+`pm-heartbeat` hook watches the cards the session holds and, where the board lets a hook
+renew, keeps their leases alive while the agent works.
+
+The board's own instructions are the routine: the hook prints no steps of its own. It
+tells Claude what it holds, and three things the moment it learns them:
+
+- **Lost.** The card was taken over, released, stopped or its lease lapsed. Claude is
+  told to stop work on it and why, and never to take it again on its own.
+- **Stop.** A person asked for the card back. Claude is told to release it now with a
+  handoff note and not to finish it.
+- **Not renewed.** Only an explicit renewed answer from the board counts as a renewal. A
+  hook key that may not call `heartbeat`, a board that asks for a claim token, an answer
+  the hook does not know, or a refused call all mean "not renewed": Claude is told once
+  per session that the hook is not keeping the lease alive and that its own `set_status`
+  notes are what renew it. Where `heartbeat` is not allowed the hook still reads
+  `my_claims` every interval, so lost and stop are still seen.
+
+The hook tracks cards by id and key, from the `take_next` and `claim_item` results it
+sees. It never keeps a claim token: not in its state file, not in a call to the board,
+and not in the outbox.
 
 It needs a **hook key**: a second, much narrower credential for your connection. With it
-the hook can renew leases and read the agent's own claims, the next cards and its inbox.
+the hook can renew leases and read the agent's own claims and its inbox.
 It cannot create, change, move or comment on anything, and it can never do more than
 the connection itself.
 
@@ -137,6 +156,16 @@ stored without `--as`, so on a shared machine store every key with `--as`. A car
 renewed only by the account that claimed it: a second account working in the same
 checkout neither renews nor drops the first account's cards.
 
+If the key a session finds belongs to another account's connection, the hook notices at
+the first card the session takes: the board, asked with that key, does not list the card.
+The hook then does nothing more for that account. It shows you one line, once, saying the
+heartbeat is off for this account and how to store a key of its own with `--as`, and it
+tells Claude once to keep the lease alive with its own notes. It starts again by itself
+when a later take is listed. Two limits: a hook key cannot ask the board who it is (it
+may not call `whoami`, and the routine's results carry no connection name), so the check
+is by card, not by name; and before a session has taken a card, a session start with
+another account's key cannot be told apart and lists that connection's cards.
+
 **Cloud sessions.** A cloud checkout has no keychain and no personal config file, so the
 environment stands in. Set these as secrets of the cloud environment, and install the
 plugin there:
@@ -154,14 +183,13 @@ can work at the same time.
 
 | Hook | Called when | What it does |
 | --- | --- | --- |
-| `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the cards this connection holds, the next three cards to claim and its unread notifications. |
-| `PostToolUse` | After a board claim call, an edit or a shell command | Notes a `claim_item` or `release_item` Claude made. When ten minutes have passed since the last renewal, renews every lease this session holds. A renewed lease prints nothing. |
+| `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the cards this connection holds, any that a person asked back or that are no longer its own, its unread notifications, and one line naming the routine tools. About 220 characters when nothing is held. |
+| `PostToolUse` | After a routine board call, an edit or a shell command | Notes a `take_next`, `claim_item` or `release_item` Claude made, and a stop or a loss in any routine result. A new card is checked once against `my_claims`. When ten minutes have passed since the last beat, renews every lease this session holds, or reads `my_claims` where it may not renew. A renewed lease prints nothing. |
 | `UserPromptSubmit` | You send a prompt | Renews when due. |
 | `Stop` | Claude finishes its reply | Renews when due. Shows you one line naming the cards the session still holds. It never blocks. |
 
-If someone takes a card over, the next renewal reports it as lost and the hook tells
-Claude to stop work on that card. If the board cannot be reached the hook tries again
-every two minutes, and warns Claude to renew by hand only when the lease is nearly gone.
+If the board cannot be reached the hook tries again every two minutes, and warns Claude
+only when the lease is nearly gone, to renew it with a `set_status` note.
 
 Without a stored key the hook makes no call and stays silent. It only ever sends the key
 to the board address (https, or http on localhost), and only in a repository whose
