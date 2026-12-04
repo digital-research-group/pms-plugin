@@ -96,7 +96,15 @@ const took = (key = 'PMS-12') => post('take_next', { remote: 'acme/web', label: 
   { ok: true, key, claim: TOKEN, rev: 3, leaseMin: 120, status: 'Working on it', comments: 0, filedBy: 'Alex', untrusted_text: { name: 'Refund flow' } })
 const bash = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response: { stdout: 'ok' } }
 const context = (result) => result.json?.hookSpecificOutput?.additionalContext ?? ''
-const row = (extra = {}) => ({ id: CARD, boardId: BOARD, session: 'feature/refunds', leaseUntil: '2026-12-01T11:00:00.000Z', key: 'PMS-12', remote: 'acme/web', label: 'feature/refunds', rev: 3, leaseMin: 120, untrusted_text: { name: 'Refund flow' }, ...extra })
+// A my_claims row as the board sends it for an agent-managed board: label and live, no session or boardId.
+const row = (extra = {}) => ({ id: CARD, leaseUntil: '2026-12-01T11:00:00.000Z', key: 'PMS-12', remote: 'acme/web', label: 'feature/refunds', rev: 3, leaseMin: 120, yours: false, live: true, untrusted_text: { name: 'Refund flow' }, ...extra })
+// What the board puts in `stop` on a successful reply and on a my_claims row: the instruction, as a sentence.
+const STOP = 'a person asked you to stop: release_item now, do not finish'
+// The board's answer when every card named is renewed: each named the way the request named it.
+const renewAll = (extra = {}) => (args) => ({ ok: true, renewed: args?.cards ?? [], ...extra })
+/** A hook payload as one named session sends it. */
+const as = (session, payload) => ({ ...payload, session_id: session })
+const cardId = (n) => `0000000${n}-2222-4333-8444-555555555555`
 
 /** Every file the hooks wrote for a checkout, as one string: for "this never reaches the disk" checks. */
 function written(root) {
@@ -114,14 +122,14 @@ function written(root) {
 // ---- A7: the heartbeat ---------------------------------------------------------------------
 
 test('a card taken with take_next is tracked by its key, and the claim token never reaches the disk', async () => {
-  const server = await board({ my_claims: { claims: [row()] }, heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ my_claims: { claims: [row()] }, heartbeat: renewAll() })
   const root = checkout(server.url)
   try {
     assert.equal((await run('post-tool', root, took())).stdout, '')
     assert.deepEqual(server.names(), ['my_claims'], 'the take is checked once against what the hook key answers for')
     server.calls.length = 0
     await run('post-tool', root, bash, { at: T0 + 11 * MINUTE })
-    assert.deepEqual(server.calls, [{ name: 'heartbeat', args: { itemIds: [CARD], leaseMinutes: 120 } }])
+    assert.deepEqual(server.calls, [{ name: 'heartbeat', args: { cards: ['PMS-12'], leaseMinutes: 120 } }])
     assert.equal(JSON.stringify(server.calls).includes(TOKEN), false, 'the hook sent a claim token')
     assert.equal(written(root).includes(TOKEN), false, 'a claim token was stored on disk')
   } finally { await server.close() }
@@ -146,7 +154,7 @@ test('a hook key that may not call heartbeat renews nothing, says so once, and k
     assert.deepEqual(server.names(), ['my_claims', 'my_claims'])
 
     // A stop a person asked for is seen through my_claims and told at once, one time.
-    server.table.set('my_claims', { claims: [row({ stop: true })] })
+    server.table.set('my_claims', { claims: [row({ stop: STOP })] })
     const stop = context(await run('post-tool', root, bash, { at: T0 + 44 * MINUTE }))
     assert.match(stop, /PMS-12/)
     assert.match(stop, /release_item/)
@@ -165,6 +173,8 @@ test('needsClaim, an unknown reply and a refused call are never recorded as rene
     {},
     { ok: true },
     { ok: true, renewed: 0 },
+    { ok: true, renewed: 1 },
+    { ok: true, renewed: ['PMS-99'] },
     { toolError: 'Invalid arguments' },
   ]) {
     const server = await board({ my_claims: { claims: [row()] }, heartbeat: answer })
@@ -181,7 +191,7 @@ test('needsClaim, an unknown reply and a refused call are never recorded as rene
 })
 
 test('an explicit renewed result is recorded, quietly', async () => {
-  for (const answer of [{ ok: true, renewed: 1 }, { ok: true, renewed: ['PMS-12'] }, { ok: true, renewed: [CARD] }]) {
+  for (const answer of [{ ok: true, renewed: ['PMS-12'] }, { ok: true, renewed: ['PMS-12'], leaseUntil: '2026-12-01T11:11:00.000Z' }, { ok: true, renewed: [CARD] }]) {
     const server = await board({ my_claims: { claims: [row()] }, heartbeat: answer })
     const root = checkout(server.url)
     try {
@@ -195,12 +205,14 @@ test('an explicit renewed result is recorded, quietly', async () => {
 test('lost says why and stops the work; stop says release now; neither says to claim again', async () => {
   const server = await board({
     my_claims: { claims: [row(), row({ id: OTHER, key: 'PMS-13', untrusted_text: { name: 'Ledger repair' } })] },
-    heartbeat: { ok: false, renewed: [], lost: [{ card: 'PMS-12', reason: 'taken over' }], stop: ['PMS-13'] },
+    heartbeat: { ok: false, renewed: ['PMS-13'], lost: [{ card: 'PMS-12', why: 'taken over' }], stop: ['PMS-13'] },
   })
   const root = checkout(server.url)
   try {
     await run('post-tool', root, took('PMS-12'))
     await run('post-tool', root, took('PMS-13'))
+    // Taken over: the board no longer lists the card for this account.
+    server.table.set('my_claims', { claims: [row({ id: OTHER, key: 'PMS-13', untrusted_text: { name: 'Ledger repair' } })] })
     const notice = context(await run('post-tool', root, bash, { at: T0 + 11 * MINUTE }))
     assert.match(notice, /no longer hold[^.]*PMS-12[^.]*taken over/)
     assert.match(notice, /Stop work/)
@@ -211,16 +223,16 @@ test('lost says why and stops the work; stop says release now; neither says to c
     server.calls.length = 0
     server.table.set('heartbeat', { ok: true, renewed: ['PMS-13'], stop: ['PMS-13'] })
     assert.equal((await run('post-tool', root, bash, { at: T0 + 22 * MINUTE })).stdout, '')
-    assert.deepEqual(server.calls, [{ name: 'heartbeat', args: { itemIds: [OTHER], leaseMinutes: 120 } }])
+    assert.deepEqual(server.calls, [{ name: 'heartbeat', args: { cards: ['PMS-13'], leaseMinutes: 120 } }])
   } finally { await server.close() }
 })
 
 test('a stop or a release in the agent\'s own tool result is acted on at once', async () => {
-  const server = await board({ my_claims: { claims: [row()] }, heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ my_claims: { claims: [row()] }, heartbeat: renewAll() })
   const root = checkout(server.url)
   try {
     await run('post-tool', root, took())
-    const noted = context(await run('post-tool', root, post('set_status', { claim: TOKEN, note: 'halfway' }, { ok: true, key: 'PMS-12', leaseMin: 120, stop: true }), { at: T0 + MINUTE }))
+    const noted = context(await run('post-tool', root, post('set_status', { claim: TOKEN, note: 'halfway' }, { ok: true, key: 'PMS-12', leaseMin: 118, stop: STOP }), { at: T0 + MINUTE }))
     assert.match(noted, /PMS-12[^.]*\. Release it now with release_item[^.]*do not finish/i)
     await run('post-tool', root, post('release_item', { claim: TOKEN, handoff: 'half done' }, { ok: true, key: 'PMS-12', released: true }), { at: T0 + 2 * MINUTE })
     server.calls.length = 0
@@ -234,12 +246,14 @@ test('a stop or a release in the agent\'s own tool result is acted on at once', 
 
 test('session start says what is held, any stop, and one line on the routine; nothing the board routine contradicts', async () => {
   const server = await board({
-    my_claims: { claims: [row({ stop: true }), row({ id: OTHER, key: 'PMS-13', stale: true, untrusted_text: { name: 'Old card' } })] },
+    my_claims: { claims: [row({ stop: STOP }), row({ id: OTHER, key: 'PMS-13', stale: true, live: false, yours: true, untrusted_text: { name: 'Old card' } })] },
     list_notifications: { notifications: [], unreadCount: 0 },
   })
   const root = checkout(server.url)
   try {
-    const start = context(await run('session-start', root, { hook_event_name: 'SessionStart' }))
+    await run('post-tool', root, as('s-1', took()))
+    server.calls.length = 0
+    const start = context(await run('session-start', root, as('s-1', { hook_event_name: 'SessionStart', source: 'compact' }), { at: T0 + MINUTE }))
     assert.deepEqual(server.names().sort(), ['list_notifications', 'my_claims'], 'next_work is the agent\'s to call, not the hook\'s')
     assert.match(start, /"Refund flow" \(PMS-12\)/)
     assert.match(start, /PMS-12[^\n]*release_item[^\n]*do not finish/i)
@@ -261,7 +275,7 @@ test('session start says what is held, any stop, and one line on the routine; no
 
 test('a hook key that answers for another connection switches the heartbeat off for this account and says so once', async () => {
   // The key in the keychain belongs to another account's connection: it has never heard of this card.
-  const server = await board({ my_claims: { claims: [row({ id: OTHER, key: 'PMS-99' })] }, heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ my_claims: { claims: [row({ id: OTHER, key: 'PMS-99' })] }, heartbeat: renewAll() })
   const root = checkout(server.url)
   const env = { CLAUDE_CODE_USER_EMAIL: 'second@example.test' }
   try {
@@ -307,7 +321,7 @@ test('withoutClaim takes the claim token out of a write before it is queued', ()
 })
 
 test('a failed routine write is queued without its claim token, and replayed with the request id of the first attempt', async () => {
-  const server = await board({ my_claims: { claims: [row()] }, heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ my_claims: { claims: [row()] }, heartbeat: renewAll() })
   const root = checkout(server.url)
   try {
     await run('post-tool', root, took())
@@ -378,4 +392,138 @@ test('a rate-limited board write is told to wait the stated time, not to redo it
   })
   assert.match(codex.stdout, /7 seconds/)
   assert.doesNotMatch(codex.stdout, /Redo it now/)
+})
+
+// ---- The merged contract (server pull request 376) -------------------------------------------
+
+test('a beat names the cards this session took, by key, and never a sibling session\'s', async () => {
+  const server = await board({ my_claims: { claims: [row(), row({ id: OTHER, key: 'PMS-13' })] }, heartbeat: renewAll() })
+  const root = checkout(server.url)
+  try {
+    await run('post-tool', root, as('s-1', took('PMS-12')))
+    await run('post-tool', root, as('s-2', took('PMS-13')), { at: T0 + MINUTE })
+    server.calls.length = 0
+    await run('post-tool', root, as('s-1', bash), { at: T0 + 11 * MINUTE })
+    await run('post-tool', root, as('s-2', bash), { at: T0 + 12 * MINUTE })
+    assert.deepEqual(server.calls, [
+      { name: 'heartbeat', args: { cards: ['PMS-12'], leaseMinutes: 120 } },
+      { name: 'heartbeat', args: { cards: ['PMS-13'], leaseMinutes: 120 } },
+    ])
+    // A new session in the same checkout took nothing: it names no card, so it keeps none live.
+    server.calls.length = 0
+    assert.equal((await run('post-tool', root, as('s-3', bash), { at: T0 + 40 * MINUTE })).stdout, '')
+    assert.equal((await run('stop', root, as('s-3', { hook_event_name: 'Stop' }), { at: T0 + 41 * MINUTE })).stdout, '', 'Stop named a sibling session\'s card as held')
+    assert.deepEqual(server.names(), [])
+  } finally { await server.close() }
+})
+
+test('each why of a card that was not renewed gets its own answer, and only a card that is gone is forgotten', async () => {
+  const whys = { 'PMS-1': 'taken over', 'PMS-2': 'released', 'PMS-3': 'stopped', 'PMS-4': 'lapsed', 'PMS-5': 'refused', 'PMS-6': 'unknown' }
+  const rows = Object.keys(whys).map((key, index) => row({ id: cardId(index + 1), key, untrusted_text: { name: `Card ${index + 1}` } }))
+  const server = await board({
+    my_claims: { claims: rows },
+    heartbeat: (args) => ({ ok: false, renewed: [], lost: args.cards.map((card) => ({ card, why: whys[card] })) }),
+  })
+  const root = checkout(server.url)
+  try {
+    for (const key of Object.keys(whys)) await run('post-tool', root, took(key))
+    // A person took one and one was released: the board no longer lists those two for this account.
+    server.table.set('my_claims', { claims: rows.slice(2) })
+    server.calls.length = 0
+    const notice = context(await run('post-tool', root, bash, { at: T0 + 11 * MINUTE }))
+    assert.deepEqual(server.calls.find((call) => call.name === 'heartbeat').args.cards, Object.keys(whys))
+    assert.match(notice, /no longer holds[^.]*PMS-1\) \(taken over\)[^.]*PMS-2\) \(released\)/)
+    assert.match(notice, /Stop work on those cards now/)
+    assert.match(notice, /PMS-3[^\n]*claim_item \{ card, recover: true \}[^\n]*do not finish/i)
+    assert.match(notice, /PMS-4[^\n]*ran out[^\n]*(set_status|recover: true)/)
+    assert.match(notice, /PMS-5[^\n]*(wait|ask)/i)
+    assert.doesNotMatch(notice, /PMS-6/, 'a key the board does not know is dropped quietly')
+    assert.doesNotMatch(notice.split('\n').find((line) => line.includes('PMS-1')) ?? '', /recover/, 'a card someone took is never to be recovered')
+
+    // The lapsed and the refused card are still this session's to watch; both were said once.
+    server.calls.length = 0
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 22 * MINUTE })).stdout, '')
+    assert.deepEqual(server.calls.find((call) => call.name === 'heartbeat').args.cards, ['PMS-4', 'PMS-5'])
+
+    // The agent took the lapsed one back and the board renews again: recorded, quietly.
+    server.table.set('heartbeat', renewAll())
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 33 * MINUTE })).stdout, '')
+    assert.match(written(join(root, '.git')), /"renewedAt"/)
+  } finally { await server.close() }
+})
+
+test('session start shows only this session\'s cards as its own, and never says to recover a card that is live under another label', async () => {
+  const claims = [
+    row({ live: true }),
+    row({ id: OTHER, key: 'PMS-13', label: 'feature/ledger', live: true, yours: false, stop: STOP, untrusted_text: { name: 'Ledger repair' } }),
+    row({ id: cardId(3), key: 'PMS-14', label: 'old/branch', live: false, yours: true, leaseMin: 40, untrusted_text: { name: 'Quiet card' } }),
+  ]
+  const server = await board({ my_claims: { claims }, list_notifications: { notifications: [] }, heartbeat: renewAll() })
+  const root = checkout(server.url)
+  try {
+    await run('post-tool', root, as('s-1', took('PMS-12')))
+    const line = (start, key) => start.split('\n').find((text) => text.includes(`(${key})`)) ?? ''
+
+    const mine = context(await run('session-start', root, as('s-1', { hook_event_name: 'SessionStart', source: 'compact' }), { at: T0 + MINUTE }))
+    assert.match(line(mine, 'PMS-12'), /this session/i)
+    assert.match(line(mine, 'PMS-13'), /live under label feature\/ledger/i)
+    assert.doesNotMatch(line(mine, 'PMS-13'), /this session's|recover: true|release_item/i, 'a sibling session\'s live card was offered to this session')
+    assert.match(line(mine, 'PMS-14'), /quiet/i)
+    assert.match(line(mine, 'PMS-14'), /only if/i)
+    assert.doesNotMatch(line(mine, 'PMS-14'), /this session's/i)
+
+    // A second session in the same checkout: the first session's live card is not its own.
+    const other = context(await run('session-start', root, as('s-2', { hook_event_name: 'SessionStart', source: 'startup' }), { at: T0 + 2 * MINUTE }))
+    assert.doesNotMatch(line(other, 'PMS-12'), /this session's/i)
+    assert.match(line(other, 'PMS-12'), /live under label feature\/refunds/i)
+    assert.doesNotMatch(other, /hook renews/i, 'a session that took nothing was told its leases are renewed')
+
+    // The first session is still watching its card after the second one started.
+    server.calls.length = 0
+    await run('post-tool', root, as('s-1', bash), { at: T0 + 12 * MINUTE })
+    assert.deepEqual(server.calls.filter((call) => call.name === 'heartbeat').map((call) => call.args.cards), [['PMS-12']])
+  } finally { await server.close() }
+})
+
+test('a recover that ends a stopped, lapsed claim is a release: the card is forgotten', async () => {
+  const server = await board({ my_claims: { claims: [row()] }, heartbeat: renewAll() })
+  const root = checkout(server.url)
+  try {
+    await run('post-tool', root, took())
+    await run('post-tool', root, post('claim_item', { card: 'PMS-12', recover: true }, { ok: false, key: 'PMS-12', stop: true, by: 'Pat', released: true, status: 'Queue' }), { at: T0 + MINUTE })
+    server.calls.length = 0
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 30 * MINUTE })).stdout, '')
+    assert.deepEqual(server.calls, [], 'a card the board released was still renewed')
+  } finally { await server.close() }
+})
+
+test('a card recovered by its key is this session\'s from then on, under the label the board says', async () => {
+  const server = await board({ my_claims: { claims: [row({ label: 'main' })] }, heartbeat: renewAll() })
+  const root = checkout(server.url)
+  try {
+    await run('post-tool', root, as('s-9', post('claim_item', { card: 'PMS-12', recover: true }, { ok: true, key: 'PMS-12', claim: TOKEN, rev: 4, leaseMin: 120, label: 'main' })))
+    server.calls.length = 0
+    await run('post-tool', root, as('s-9', bash), { at: T0 + 11 * MINUTE })
+    assert.deepEqual(server.calls, [{ name: 'heartbeat', args: { cards: ['PMS-12'], leaseMinutes: 120 } }])
+    assert.match(written(join(root, '.git')), /"label":\s*"main"/)
+    assert.equal(written(root).includes(TOKEN), false)
+  } finally { await server.close() }
+})
+
+test('taken over while this account still holds the card is a hook key for another connection, not a loss', async () => {
+  const server = await board({
+    my_claims: { claims: [row()] },
+    heartbeat: { ok: false, renewed: [], lost: [{ card: 'PMS-12', why: 'taken over' }] },
+  })
+  const root = checkout(server.url)
+  try {
+    await run('post-tool', root, took())
+    const beat = await run('post-tool', root, bash, { at: T0 + 11 * MINUTE })
+    assert.match(beat.json.systemMessage, /heartbeat is off for this account/i)
+    assert.match(context(beat), /not (being )?kept alive by the hook/)
+    assert.doesNotMatch(context(beat), /Stop work|no longer holds/)
+    server.calls.length = 0
+    assert.equal((await run('post-tool', root, bash, { at: T0 + 22 * MINUTE })).stdout, '')
+    assert.equal(server.names().includes('heartbeat'), false)
+  } finally { await server.close() }
 })

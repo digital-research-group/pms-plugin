@@ -108,12 +108,14 @@ const claimed = (itemId = CARD, session = 'B/harness') => ({
 const bash = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response: { stdout: 'ok' } }
 const context = (result) => result.json?.hookSpecificOutput?.additionalContext ?? ''
 // The renewals alone: a claim is also checked once against my_claims (tests/routine.test.mjs).
+// The board's answer when every card named is renewed: each named the way the request named it.
+const renewAll = (leaseUntil) => (args) => ({ ok: true, renewed: args?.cards ?? [], ...(leaseUntil ? { leaseUntil } : {}) })
 const beats = (server) => server.calls.filter((call) => call.name === 'heartbeat')
 
 // ---- The hook --------------------------------------------------------------------------------
 
 test('silent and offline with no config, a disabled heartbeat, or a committed config', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ heartbeat: renewAll() })
   try {
     for (const root of [
       checkout(null),
@@ -131,7 +133,7 @@ test('silent and offline with no config, a disabled heartbeat, or a committed co
 })
 
 test('a config reached through a committed symlink or inside a submodule is not trusted, so the key goes nowhere', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1 }, my_claims: { claims: [] } })
+  const server = await board({ heartbeat: renewAll(), my_claims: { claims: [] } })
   try {
     // A clone that ships .claude as a symlink to a tracked directory holding the config.
     const linked = checkout(null)
@@ -159,7 +161,7 @@ test('a config reached through a committed symlink or inside a submodule is not 
 })
 
 test('notes a claim, stays quiet inside the interval, then renews every ten minutes with no output', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1, leaseUntil: '2026-12-01T09:40:00.000Z' } })
+  const server = await board({ heartbeat: renewAll('2026-12-01T09:40:00.000Z') })
   const root = checkout(config(server.url))
   try {
     assert.equal((await run('post-tool', root, claimed())).stdout, '')
@@ -170,7 +172,7 @@ test('notes a claim, stays quiet inside the interval, then renews every ten minu
     assert.equal(beat.stdout, '', 'a renewed lease must cost the agent no tokens')
     assert.equal(beats(server).length, 1)
     assert.deepEqual(beats(server)[0], {
-      name: 'heartbeat', args: { itemIds: [CARD], leaseMinutes: 120 }, auth: `Bearer ${KEY}`, method: 'tools/call',
+      name: 'heartbeat', args: { cards: [CARD], leaseMinutes: 120 }, auth: `Bearer ${KEY}`, method: 'tools/call',
       agent: beats(server)[0].agent,
     })
     assert.match(beats(server)[0].agent, /^pms-plugin-hook\/\d+\.\d+\.\d+$/)
@@ -183,7 +185,7 @@ test('notes a claim, stays quiet inside the interval, then renews every ten minu
 })
 
 test('reads a claim made through the grouped items tool, and forgets it on release', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ heartbeat: renewAll() })
   const root = checkout(config(server.url))
   try {
     await run('post-tool', root, {
@@ -202,7 +204,7 @@ test('reads a claim made through the grouped items tool, and forgets it on relea
 })
 
 test('a claim that lost the race, a failed call and another server\'s tool are not noted', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1 } })
+  const server = await board({ heartbeat: renewAll() })
   const root = checkout(config(server.url))
   try {
     await run('post-tool', root, { ...claimed(), tool_response: text({ ok: false, heldBy: 'MA Claude A', leaseUntil: '2026-12-01T09:30:00.000Z' }) })
@@ -214,7 +216,7 @@ test('a claim that lost the race, a failed call and another server\'s tool are n
 })
 
 test('tells the agent to stop when a card was taken over, once, and stops renewing it', async () => {
-  const server = await board({ heartbeat: (args) => (args.itemIds.includes(CARD) ? { ok: false, renewed: args.itemIds.length - 1, lost: [CARD] } : { ok: true, renewed: args.itemIds.length }) })
+  const server = await board({ heartbeat: (args) => (args.cards.includes(CARD) ? { ok: false, renewed: args.cards.filter((card) => card !== CARD), lost: [{ card: CARD, why: 'taken over' }] } : { ok: true, renewed: args.cards }) })
   const root = checkout(config(server.url))
   try {
     await run('post-tool', root, claimed(CARD))
@@ -228,13 +230,13 @@ test('tells the agent to stop when a card was taken over, once, and stops renewi
     assert.doesNotMatch(context(beat), new RegExp(OTHER))
 
     const next = await run('post-tool', root, bash, { at: T0 + 23 * MINUTE })
-    assert.deepEqual(server.calls.at(-1).args.itemIds, [OTHER])
+    assert.deepEqual(server.calls.at(-1).args.cards, [OTHER])
     assert.equal(next.stdout, '')
   } finally { await server.close() }
 })
 
 test('a takeover found at Stop is told to the agent on its next turn', async () => {
-  const server = await board({ heartbeat: { ok: false, renewed: 0, lost: [CARD] } })
+  const server = await board({ heartbeat: { ok: false, renewed: [], lost: [{ card: CARD, why: 'taken over' }] } })
   const root = checkout(config(server.url))
   try {
     await run('post-tool', root, claimed())
@@ -301,7 +303,7 @@ test('session start shows held cards and unread mentions as data, and drops what
       { id: 'cccccccc-dddd-4eee-8fff-000000000000', boardId: BOARD, session: 'B/other', leaseUntil: '2026-12-01T08:00:00.000Z', stale: true, untrusted_text: { name: 'Old card' } },
     ] },
     list_notifications: { notifications: [{ id: 'n1', itemId: CARD, untrusted_text: { title: 'MA Claude A mentioned you', message: 'see the handoff' } }], unreadCount: 3 },
-    heartbeat: (args) => ({ ok: true, renewed: args.itemIds.length }),
+    heartbeat: renewAll(),
   })
   const root = checkout(config(server.url))
   try {
@@ -323,7 +325,7 @@ test('session start shows held cards and unread mentions as data, and drops what
     // OTHER was noted locally but the board no longer lists it for us: it is dropped, CARD is kept.
     server.calls.length = 0
     await run('post-tool', root, bash, { at: T0 + 20 * MINUTE })
-    assert.deepEqual(beats(server)[0].args.itemIds, [CARD])
+    assert.deepEqual(beats(server)[0].args.cards, [CARD])
   } finally { await server.close() }
 })
 
@@ -360,7 +362,7 @@ test('a refused key is reported at session start and never retried in a loop', a
 })
 
 test('Stop tells the person which cards are still held, without blocking, once per ten minutes', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1, leaseUntil: '2026-12-01T09:45:00.000Z' } })
+  const server = await board({ heartbeat: renewAll('2026-12-01T09:45:00.000Z') })
   const root = checkout(config(server.url))
   try {
     assert.equal((await run('stop', root, { hook_event_name: 'Stop' })).stdout, '', 'spoke with nothing held')
@@ -471,13 +473,17 @@ test('the claims block has safe defaults, and a mistake in it never switches boa
   assert.deepEqual(plain.config.claims, { session: 'B/harness', url: null, heartbeat: true, heartbeatMs: 10 * MINUTE, leaseMinutes: 120 })
   const tuned = load(['  heartbeat_minutes: 5', '  lease_minutes: 60', '  url: https://pm.example.com/mcp'])
   assert.deepEqual(tuned.config.claims, { session: 'B/harness', url: 'https://pm.example.com/mcp', heartbeat: true, heartbeatMs: 5 * MINUTE, leaseMinutes: 60 })
-  const wrong = load(['  heartbeat_minutes: 25', '  lease_minutes: 999', '  colour: blue'])
+  const wrong = load(['  heartbeat_minutes: 0', '  lease_minutes: 999', '  colour: blue'])
   assert.equal(wrong.state, 'ok')
   assert.equal(wrong.config.claims.leaseMinutes, 120)
-  assert.equal(wrong.config.claims.heartbeatMs, 25 * MINUTE)
-  assert.equal(wrong.warnings.length, 2)
-  const tight = load(['  heartbeat_minutes: 25', '  lease_minutes: 30'])
-  assert.equal(tight.config.claims.heartbeatMs, 15 * MINUTE, 'a beat must land at least twice per lease')
+  assert.equal(wrong.config.claims.heartbeatMs, 10 * MINUTE)
+  assert.equal(wrong.warnings.length, 3)
+  const tight = load(['  heartbeat_minutes: 8', '  lease_minutes: 10'])
+  assert.equal(tight.config.claims.heartbeatMs, 5 * MINUTE, 'a beat must land at least twice per lease')
+  // The board calls a card quiet after 20 minutes with no holder call: a beat must land twice inside that too.
+  const slow = load(['  heartbeat_minutes: 15'])
+  assert.equal(slow.config.claims.heartbeatMs, 10 * MINUTE, 'a beat slower than half the 20 minute live window')
+  assert.equal(slow.warnings.length, 1)
 })
 
 // ---- One key per Claude account, and the cloud ------------------------------------------------
@@ -525,7 +531,7 @@ test('storeHookKey and removeHookKey file a named account\'s key under its own e
 })
 
 test('a second account in the same checkout neither renews nor loses the first account\'s cards', async () => {
-  const server = await board({ heartbeat: (args) => ({ ok: true, renewed: args.itemIds.length, leaseUntil: '2026-12-01T09:50:00.000Z' }) })
+  const server = await board({ heartbeat: renewAll('2026-12-01T09:50:00.000Z') })
   const root = checkout(config(server.url))
   const as = (email) => ({ env: { CLAUDE_CODE_USER_EMAIL: email } })
   try {
@@ -534,22 +540,22 @@ test('a second account in the same checkout neither renews nor loses the first a
 
     const second = await run('user-prompt', root, {}, { ...as('b@example.com'), at: T0 + 12 * MINUTE })
     assert.equal(second.stdout, '')
-    assert.deepEqual(beats(server).map((call) => call.args.itemIds), [[OTHER]], 'account B renewed account A\'s card')
+    assert.deepEqual(beats(server).map((call) => call.args.cards), [[OTHER]], 'account B renewed account A\'s card')
 
     await run('user-prompt', root, {}, { ...as('a@example.com'), at: T0 + 13 * MINUTE })
-    assert.deepEqual(beats(server).map((call) => call.args.itemIds), [[OTHER], [CARD]], 'account A\'s card was dropped or not renewed')
+    assert.deepEqual(beats(server).map((call) => call.args.cards), [[OTHER], [CARD]], 'account A\'s card was dropped or not renewed')
   } finally { await server.close() }
 })
 
 test('in a cloud checkout with no config file, the environment alone turns the heartbeat on', async () => {
-  const server = await board({ heartbeat: { ok: true, renewed: 1, leaseUntil: '2026-12-01T09:40:00.000Z' } })
+  const server = await board({ heartbeat: renewAll('2026-12-01T09:40:00.000Z') })
   const root = checkout(null)
   const host = new URL(server.url).host
   const cloud = { key: null, env: { PMS_HOOK_KEY: KEY, PMS_HOOK_KEY_HOST: host, PMS_BOARD_ID: BOARD, CLAUDE_PLUGIN_OPTION_MCP_URL: server.url } }
   try {
     await run('post-tool', root, claimed(), cloud)
     assert.equal((await run('user-prompt', root, {}, { ...cloud, at: T0 + 10 * MINUTE })).stdout, '')
-    assert.deepEqual(beats(server).map((call) => [call.name, call.args.itemIds, call.auth]), [['heartbeat', [CARD], `Bearer ${KEY}`]])
+    assert.deepEqual(beats(server).map((call) => [call.name, call.args.cards, call.auth]), [['heartbeat', [CARD], `Bearer ${KEY}`]])
 
     // Not without a board id, and not with a board id that is not an id.
     const bare = checkout(null)
