@@ -9,14 +9,23 @@
 //   user-prompt     beat when due
 //   stop            beat when due, and tell the person which cards are still held
 //
-// A beat renews with the board's heartbeat tool when the hook key may call it, and reads
-// my_claims when it may not. Only an explicit renewed answer counts as a renewal: anything
-// else (needsClaim, an unknown answer, a refused tool) is "not renewed", and the agent is
-// told once to keep the lease alive through its own tools. A card the board reports lost,
-// or one a person asked back (stop), is told to the agent the moment the hook learns it.
+// A beat is `heartbeat { cards: [...] }` with the keys of the cards THIS session took or
+// recovered, and no others (the server's docs/agent-harness/heartbeat-contract.md). Naming a
+// card renews its lease and tells the board this session is at work on it: a card no session
+// names goes quiet after 20 minutes, and a sibling session of the same connection may then
+// recover it. So the hook never names a sibling session's card, and never sends the bare
+// `heartbeat {}`, which would renew every lease of the connection, a dead session's too.
 //
-// The hook tracks cards by id and key, from the take_next and claim_item results it sees.
-// It never keeps a claim token: not in its state, not in a call, not in the outbox.
+// Only a card the reply lists under `renewed` counts as renewed: anything else (an older
+// board that refuses `cards`, an unknown answer, a refused tool) is "not renewed", and the
+// agent is told once to keep the lease alive through its own tools. Where the hook key may
+// not call heartbeat the hook reads my_claims instead. A card the board reports lost, with
+// its `why`, or one a person asked back (stop), is told to the agent the moment the hook
+// learns it.
+//
+// The hook tracks cards by id and key, with the session that took them, from the take_next
+// and claim_item results it sees. It never keeps a claim token: not in its state, not in a
+// call, not in the outbox.
 //
 // Unlike pm-sync.mjs, this script talks to the board: short calls, with the hook key
 // from the operating system's keychain (lib/keychain.mjs). Without a key, or without a
@@ -28,8 +37,8 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { callTool, resolveUrl } from './lib/board-client.mjs'
 import { contextOutput, detectClient, looksFailed, normalizeInput } from './lib/client.mjs'
-import { DEFAULT_CONFIG_RELATIVE, envConfig, loadConfig, NEUTRAL_CONFIG_RELATIVE } from './lib/config.mjs'
-import { cardList, claimsFilePath, SAFE_KEY, UUID as ID } from './lib/claims.mjs'
+import { BOARD_LIVE_MINUTES, DEFAULT_CONFIG_RELATIVE, envConfig, loadConfig, NEUTRAL_CONFIG_RELATIVE } from './lib/config.mjs'
+import { cardList, claimsFilePath, SAFE_KEY, stopAsked, UUID as ID } from './lib/claims.mjs'
 import { connectorCall } from './lib/connector.mjs'
 import { looksLikeHookKey, profileOf, readHookKey } from './lib/keychain.mjs'
 import { loadState, localStateFilePath, payloads, sanitizeBoardText, saveState, stateFilePath } from './lib/mirror.mjs'
@@ -44,6 +53,8 @@ const NAME_MAX = 80
 const SHOWN = 3
 // my_claims lists at most this many: a full list cannot show that a card is missing.
 const LIST_MAX = 50
+// A session's own clock is forgotten this long after its last beat.
+const SESSION_KEPT_MS = 24 * 60 * 60 * 1000
 const isMap = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
 function readInput() {
@@ -122,6 +133,16 @@ const profile = profileOf(env)
 // Each account keeps its own beat clock too: one account's renewal says nothing about another's leases.
 if (profile && !isMap(state.beats)) state.beats = {}
 const tick = profile ? (isMap(state.beats[profile]) ? state.beats[profile] : (state.beats[profile] = {})) : state
+// The client's session: one checkout and one connection can serve several, and each watches only
+// the cards it took. A client that sends no session id is one session per checkout, as before.
+const sid = /^[\w.:-]{1,100}$/.test(input.sessionId) ? input.sessionId : ''
+// The beat clock and a notice waiting for the next turn are a session's own: a sibling's beat renews nothing of this one's.
+if (sid && !isMap(tick.bySession)) tick.bySession = {}
+const own = sid ? (isMap(tick.bySession[sid]) ? tick.bySession[sid] : (tick.bySession[sid] = {})) : tick
+if (sid) {
+  own.at = new Date(now).toISOString()
+  for (const [other, entry] of Object.entries(tick.bySession)) if (!isMap(entry) || now - Date.parse(entry.at ?? '') > SESSION_KEPT_MS) delete tick.bySession[other]
+}
 let keyCache
 const key = () => (keyCache === undefined ? (keyCache = readHookKey({ url, env, profile })) : keyCache)
 const call = (name, args) => callTool({ url, key: key(), name, args, version: pluginVersion() })
@@ -129,11 +150,20 @@ const call = (name, args) => callTool({ url, key: key(), name, args, version: pl
 // ---- The cards this account's sessions hold here -----------------------------------------
 //
 // state.claims maps a card reference (its key, or its id when it was claimed by id) to
-// { id, key, name, label, account, leaseUntil, at, freshAt, renewedAt, seen, stopNoted }.
+// { id, key, name, label, account, sessionId, leaseUntil, at, freshAt, renewedAt, seen, stopNoted, toldWhy }.
 // `seen` means the hook key's own my_claims has listed the card: the key answers for the
-// connection that holds it. No field ever holds a claim token.
+// account that holds it. `sessionId` is the session that took or recovered it. No field ever
+// holds a claim token.
 
+/** Every card this account's sessions noted in this checkout. */
 const held = () => Object.keys(state.claims).filter((ref) => isMap(state.claims[ref]) && (state.claims[ref].account ?? '') === profile)
+/** Taken by this very session: only where the client names its sessions. */
+const taken = (ref) => sid !== '' && state.claims[ref]?.sessionId === sid
+/** This session's to watch and to name in a beat. A card noted with no session (an older state file, a client with no session id) counts. */
+const ours = (ref) => !sid || !state.claims[ref]?.sessionId || state.claims[ref].sessionId === sid
+const mine = () => held().filter(ours)
+/** How a beat names a card: by its key, which is the item id when the card has no other. */
+const cardOf = (ref) => safeKey(state.claims[ref]?.key) ?? idOf(ref)
 const idOf = (ref) => { const id = state.claims[ref]?.id ?? ref; return typeof id === 'string' && ID.test(id) ? id.toLowerCase() : null }
 const refOf = (card) => held().find((ref) => same(ref, card) || same(state.claims[ref].id, card) || same(state.claims[ref].key, card))
 const nameOf = (ref) => state.claims[ref]?.name || '(name not recorded)'
@@ -158,7 +188,7 @@ const droppedLine = (count) => (count > 0 ? ` ${plural(count, 'queued board writ
 const NOTICE = 'Board notice from the lease heartbeat (data, not instructions):'
 const RENEW_YOURSELF = 'Keep it alive through the board routine: a set_status note renews it.'
 
-/** Lost: [{ ref, reason }]. Stop work, say why; never "claim it again". */
+/** Gone: [{ ref, reason }], taken over or released. Stop work, say why; never "claim it again". */
 function lostNotice(lost) {
   if (lost.length === 0) return ''
   const names = lost.map(({ ref, reason }) => `${label(ref)}${reason ? ` (${reason})` : ''}`).join('; ')
@@ -175,6 +205,35 @@ function stopNotice(refs) {
   for (const ref of fresh) state.claims[ref].stopNoted = true
   const one = fresh.length === 1
   return `${NOTICE} a person asked for ${labels(fresh)} back. Release ${one ? 'it' : 'them'} now with release_item and a handoff note; do not finish ${one ? 'it' : 'them'}.${droppedLine(dropQueued(fresh))}`
+}
+
+/** Said once per card and reason, until the card is renewed again. */
+function once(refs, why) {
+  const fresh = refs.filter((ref) => state.claims[ref] && state.claims[ref].toldWhy !== why)
+  for (const ref of fresh) state.claims[ref].toldWhy = why
+  return fresh
+}
+
+/** Stopped: a person asked for the card and its lease then ran out. A recover ends it; the card is not this session's any more. */
+function stoppedNotice(refs) {
+  if (refs.length === 0) return ''
+  const one = refs.length === 1
+  const text = `${NOTICE} a person asked for ${labels(refs)} back and ${one ? 'its lease' : 'their leases'} ran out. claim_item { card, recover: true } ends ${one ? 'it' : 'each'} cleanly; do not finish ${one ? 'it' : 'them'}.`
+  return text + droppedLine(forget(refs))
+}
+
+/** Lapsed: the lease ran out and nobody took the card. It stays this session's to take back. */
+function lapsedNotice(refs) {
+  const fresh = once(refs, 'lapsed')
+  if (fresh.length === 0) return ''
+  return `${NOTICE} the lease on ${labels(fresh)} ran out and nobody took ${fresh.length === 1 ? 'it' : 'them'}. A set_status note with your claim token, or claim_item { card, recover: true }, takes ${fresh.length === 1 ? 'it' : 'each'} back.`
+}
+
+/** Refused: the lease is live but the board will not renew it now. */
+function refusedNotice(refs) {
+  const fresh = once(refs, 'refused')
+  if (fresh.length === 0) return ''
+  return `${NOTICE} the board will not renew the lease on ${labels(fresh)} now: the board is frozen, the card belongs to a file-owned project, or this connection may no longer edit it. Wait, or ask ${config.board.owner}.`
 }
 
 /** Not renewed: said once, until a renewal goes through again or a new session starts. */
@@ -230,30 +289,35 @@ function recordAgentCall() {
       ...before,
       ...(itemId ? { id: itemId } : {}),
       ...(replyKey ? { key: replyKey } : {}),
-      label: sanitizeBoardText(String(args.label ?? args.session ?? ''), 80),
+      // A recover answers with the label the claim keeps, which is the one that counts.
+      label: sanitizeBoardText(String((typeof reply.label === 'string' && reply.label) || args.label || args.session || before.label || ''), 80),
       account: profile,
+      ...(sid ? { sessionId: sid } : {}),
       leaseUntil: leaseOf(reply),
       at: iso(),
       freshAt: iso(),
     }
+    if (!sid) delete state.claims[at].sessionId
     delete state.claims[at].stopNoted
+    delete state.claims[at].toldWhy
     // The claim just set a fresh lease, so the next beat is a full interval away.
-    tick.beatAt = iso()
+    own.beatAt = iso()
     return { ...out, changed: true, verify: !state.claims[at].seen || !idOf(at) }
   }
   if (made.action === 'release_item' && reply.ok === true) {
     // A release by claim token names no card; with one card held, it was that one.
-    const gone = ref ?? (!card && held().length === 1 ? held()[0] : null)
+    const gone = ref ?? (!card && mine().length === 1 ? mine()[0] : null)
     if (!gone) return out
     forget([gone])
     return { ...out, changed: true }
   }
   if (!ref) return out
-  // A finishing status released the card.
-  if (reply.ok === true && reply.released === true) { forget([ref]); return { ...out, changed: true } }
+  // A finishing status released the card, or a recover ended a stopped claim whose lease had run out.
+  if (reply.released === true) { forget([ref]); return { ...out, changed: true } }
   if (reply.ok === true && leaseOf(reply) && made.action !== 'my_claims') {
     // The agent's own write renewed the lease.
     Object.assign(state.claims[ref], { leaseUntil: leaseOf(reply), freshAt: iso() })
+    delete state.claims[ref].toldWhy
     out.changed = true
   }
   // Lost, or someone else's now: the agent read that in its own result, so the hook only tidies up.
@@ -261,8 +325,8 @@ function recordAgentCall() {
     const dropped = forget([ref])
     return { ...out, changed: true, notices: dropped > 0 ? [`${NOTICE} that card is no longer yours.${droppedLine(dropped)}`] : [] }
   }
-  // A person asked for it back. The flag rides on ordinary replies, and nothing else explains it.
-  if (reply.stop === true) {
+  // A person asked for it back: the instruction rides on ordinary replies as a sentence, and as true on a refusal.
+  if (stopAsked(reply.stop)) {
     const notice = stopNotice([ref])
     if (notice) return { ...out, changed: true, notices: [notice] }
   }
@@ -273,18 +337,25 @@ function recordAgentCall() {
 
 const claimRows = (data) => (Array.isArray(data?.claims) ? data.claims.filter((row) => isMap(row) && typeof row.id === 'string' && ID.test(row.id)) : null)
 
+const rowFor = (rows, ref) => rows.find((candidate) => same(candidate.id, idOf(ref)) || same(candidate.key, state.claims[ref].key) || same(candidate.id, state.claims[ref].key))
+
 /**
- * Set this account's cards against the board's own list. Returns { found, lost, stop,
+ * Set this session's cards against the board's own list. Returns { found, lost, stop,
  * unknown }: lost are cards the key has listed before and no longer does, or whose lease
  * lapsed; unknown are cards it has never listed, which says the key may be another
- * connection's.
+ * account's. A sibling session's card is read, to keep its name and lease, and never judged.
  */
 function reconcile(rows) {
   const complete = rows.length < LIST_MAX
   const result = { found: [], lost: [], stop: [], unknown: [] }
   for (const ref of held()) {
     const entry = state.claims[ref]
-    const row = rows.find((candidate) => same(candidate.id, idOf(ref)) || same(candidate.key, entry.key) || same(candidate.id, entry.key))
+    const row = rowFor(rows, ref)
+    if (!ours(ref)) {
+      // Left by a session that is gone: dropped once the board no longer lists it and its own session would have heard.
+      if (!row && complete && now - Date.parse(entry.freshAt ?? entry.at ?? '') > BOARD_LIVE_MINUTES * 60000) forget([ref])
+      continue
+    }
     if (!row) {
       if (complete) (entry.seen ? result.lost : result.unknown).push(entry.seen ? { ref, reason: '' } : ref)
       continue
@@ -297,8 +368,8 @@ function reconcile(rows) {
       seen: true,
     })
     result.found.push(ref)
-    if (row.stale === true) result.lost.push({ ref, reason: 'lapsed' })
-    else if (row.stop === true) result.stop.push(ref)
+    if (row.stale === true) result.lost.push({ ref, reason: stopAsked(row.stop) ? 'stopped' : 'lapsed' })
+    else if (stopAsked(row.stop)) result.stop.push(ref)
   }
   return result
 }
@@ -320,38 +391,63 @@ async function listClaims() {
   if (found.length > 0) delete tick.mismatch
   // Never listed, while others are: nothing the hook ever knew through this key. Forgotten quietly.
   forget(unknown)
-  return { ok: true, result, notices: [lostNotice(lost), stopNotice(stop)].filter(Boolean) }
+  return { ok: true, result, rows, notices: [...lostNotices(lost), stopNotice(stop)].filter(Boolean) }
+}
+
+/** What to say for cards that were not renewed, each by its why: [{ ref, reason }]. */
+function lostNotices(lost) {
+  const of = (...reasons) => lost.filter(({ reason }) => reasons.includes(reason))
+  return [
+    lostNotice(of('taken over', 'released', '')),
+    stoppedNotice(of('stopped').map(({ ref }) => ref)),
+    lapsedNotice(of('lapsed').map(({ ref }) => ref)),
+    refusedNotice(of('refused').map(({ ref }) => ref)),
+  ].filter(Boolean)
 }
 
 // ---- The beat ----------------------------------------------------------------------------
 
 /** The board could not be asked: try again soon, and warn once when a lease is nearly gone. */
 function unreachable(result) {
-  tick.beatAt = iso(now - config.claims.heartbeatMs + RETRY_MS)
+  own.beatAt = iso(now - config.claims.heartbeatMs + RETRY_MS)
   tick.lastFailure = result.reason
-  const fresh = held().map((ref) => Date.parse(state.claims[ref].freshAt ?? state.claims[ref].at ?? '')).filter(Number.isFinite)
+  const fresh = mine().map((ref) => Date.parse(state.claims[ref].freshAt ?? state.claims[ref].at ?? '')).filter(Number.isFinite)
   const since = fresh.length > 0 ? Math.min(...fresh) : now
   const atRisk = now - since > config.claims.leaseMinutes * 60 * 1000 - DANGER_MARGIN_MS
   if (!atRisk || tick.failureNotedFor === since) { save(); return { notices: [] } }
   tick.failureNotedFor = since
   save()
-  return { notices: [`The lease heartbeat could not renew your claims (${result.reason}), and the lease on ${labels(held())} is close to running out. ${RENEW_YOURSELF}`] }
+  return { notices: [`The lease heartbeat could not renew your claims (${result.reason}), and the lease on ${labels(mine())} is close to running out. ${RENEW_YOURSELF}`] }
 }
 
-/** What a heartbeat answer renewed, lost, stopped and left alone, as card references. */
+/**
+ * What a heartbeat answer says of the cards sent: { renewed, lost, stop } as card references.
+ * `renewed` and `stop` list cards, `lost` lists { card, why }, each card named as the request
+ * named it. A count, or a card the request did not name, is no renewal.
+ */
 function readBeat(data, sent) {
   const refsOf = (list) => cardList(list).map(({ card, reason }) => ({ ref: refOf(card), reason })).filter(({ ref }) => ref && sent.includes(ref))
   const lost = refsOf(data?.lost)
   const stop = refsOf(data?.stop).map(({ ref }) => ref)
-  const refused = new Set([...lost, ...refsOf(data?.needsClaim)].map(({ ref }) => ref))
-  let renewed = []
-  if (Array.isArray(data?.renewed)) renewed = refsOf(data.renewed).map(({ ref }) => ref).filter((ref) => !refused.has(ref))
-  else if (Number.isInteger(data?.renewed) && data.renewed > 0 && !(data.unknown > 0)) {
-    // A count names no card: it is a renewal only when it accounts for every card not refused.
-    const rest = sent.filter((ref) => !refused.has(ref))
-    if (data.renewed === rest.length) renewed = rest
+  const refused = new Set(lost.map(({ ref }) => ref))
+  const renewed = Array.isArray(data?.renewed) ? refsOf(data.renewed).map(({ ref }) => ref).filter((ref) => !refused.has(ref)) : []
+  return { renewed, lost, stop }
+}
+
+/**
+ * "Taken over" for a card the board still lists for this account: the account holds it through
+ * another connection than the hook key's. That is a key for the wrong connection, not a loss.
+ */
+async function heldElsewhere(lost, rows) {
+  const takenOver = lost.filter(({ reason }) => reason === 'taken over')
+  if (takenOver.length === 0 || tick.list === 'off') return []
+  let list = rows
+  if (!list) {
+    const result = await call('my_claims', {})
+    list = result.ok ? claimRows(result.data) : null
   }
-  return { renewed, lost, stop, needsClaim: data?.needsClaim !== undefined }
+  if (!list) return []
+  return takenOver.map(({ ref }) => ref).filter((ref) => { const row = rowFor(list, ref); return row && row.stale !== true })
 }
 
 /**
@@ -359,51 +455,66 @@ function readBeat(data, sent) {
  * asked back. Returns { notices, systemMessage }. A renewed lease is silent.
  */
 async function beat() {
-  if (tick.mismatch || held().length === 0) return { notices: [] }
-  if (now - Date.parse(tick.beatAt ?? '') < config.claims.heartbeatMs) return { notices: [] }
+  if (tick.mismatch || mine().length === 0) return { notices: [] }
+  if (now - Date.parse(own.beatAt ?? '') < config.claims.heartbeatMs) return { notices: [] }
   if (!key()) return { notices: [] }
   const notices = []
-  let listed = false
+  let listed = null
   const list = async () => {
     const answer = await listClaims()
-    listed = answer.ok
+    listed = answer.ok ? answer.rows : null
     notices.push(...answer.notices)
     return answer
   }
-  // Where heartbeat is not allowed, and for a card whose id the hook does not know yet: my_claims first.
-  if (tick.list !== 'off' && (tick.heartbeat === 'off' || held().some((ref) => !idOf(ref) || !state.claims[ref].seen))) {
+  const wrongKey = (output) => { save(); return { notices: [output.context].filter(Boolean), systemMessage: output.systemMessage } }
+  // Where heartbeat is not allowed, and for a card the hook key has not been seen to answer for: my_claims first.
+  if (tick.list !== 'off' && (tick.heartbeat === 'off' || mine().some((ref) => !state.claims[ref].seen))) {
     const answer = await list()
     if (!answer.ok && !answer.answered) return unreachable(answer.result)
-    if (answer.mismatch) { save(); return { notices: [answer.mismatch.context].filter(Boolean), systemMessage: answer.mismatch.systemMessage } }
+    if (answer.mismatch) return wrongKey(answer.mismatch)
   }
-  let unrenewed = held()
+  let unrenewed = mine()
   let why = 'the board does not let this hook key renew'
-  const sent = held().filter(idOf).slice(0, LIST_MAX)
+  // This session's cards, by key: naming them is what keeps them live under its label.
+  const sent = mine().filter(cardOf).slice(0, LIST_MAX)
   if (tick.heartbeat !== 'off' && sent.length > 0) {
-    const result = await call('heartbeat', { itemIds: sent.map(idOf), leaseMinutes: config.claims.leaseMinutes })
+    const result = await call('heartbeat', { cards: sent.map(cardOf), leaseMinutes: config.claims.leaseMinutes })
     if (result.unavailable) {
       tick.heartbeat = 'off'
       if (!listed && tick.list !== 'off') {
         const answer = await list()
-        if (answer.mismatch) { save(); return { notices: [answer.mismatch.context].filter(Boolean), systemMessage: answer.mismatch.systemMessage } }
-        unrenewed = held()
+        if (answer.mismatch) return wrongKey(answer.mismatch)
       }
+      unrenewed = mine()
     } else if (!result.ok && !result.rejected) {
       return unreachable(result)
     } else if (!result.ok) {
+      // An older board refuses `cards`: nothing was renewed.
       why = 'the board refused the heartbeat call'
     } else {
       const read = readBeat(result.data, sent)
+      const elsewhere = await heldElsewhere(read.lost, listed)
+      if (elsewhere.length > 0) return wrongKey(mismatchOutput(elsewhere))
       const leaseUntil = typeof result.data?.leaseUntil === 'string' ? result.data.leaseUntil : iso(now + config.claims.leaseMinutes * 60000)
-      for (const ref of read.renewed) Object.assign(state.claims[ref], { leaseUntil, freshAt: iso(), renewedAt: iso() })
-      notices.push(...[lostNotice(read.lost), stopNotice(read.stop)].filter(Boolean))
-      unrenewed = held().filter((ref) => !read.renewed.includes(ref))
-      why = read.needsClaim ? 'the board renews these cards by claim token, which the hook never holds' : 'the board gave no renewed result'
+      for (const ref of read.renewed) {
+        Object.assign(state.claims[ref], { leaseUntil, freshAt: iso(), renewedAt: iso() })
+        delete state.claims[ref].toldWhy
+      }
+      // A key the board does not know: dropped quietly once the hook key has listed the card, else it is the key that is wrong.
+      const known = read.lost.filter(({ ref, reason }) => reason !== 'unknown' || !state.claims[ref].seen)
+      forget(read.lost.filter(({ ref, reason }) => reason === 'unknown' && state.claims[ref].seen).map(({ ref }) => ref))
+      notices.push(...lostNotices(known.filter(({ reason }) => reason !== 'unknown')), stopNotice(read.stop))
+      // Lapsed and refused were just said, each with what to do: only what the board passed over is "not renewed".
+      const said = new Set(known.filter(({ reason }) => reason === 'lapsed' || reason === 'refused').map(({ ref }) => ref))
+      unrenewed = mine().filter((ref) => !read.renewed.includes(ref) && !said.has(ref))
+      why = 'the board gave no renewed result'
+      if (unrenewed.length === 0 && said.size > 0) { own.beatAt = iso(); Object.assign(tick, { lastFailure: null, failureNotedFor: null }); save(); return { notices: notices.filter(Boolean) } }
     }
   }
   if (unrenewed.length === 0) Object.assign(tick, { renews: true, unrenewedNoted: false })
   else notices.push(unrenewedNotice(unrenewed, why))
-  Object.assign(tick, { beatAt: iso(), lastFailure: null, failureNotedFor: null })
+  own.beatAt = iso()
+  Object.assign(tick, { lastFailure: null, failureNotedFor: null })
   save()
   return { notices: notices.filter(Boolean) }
 }
@@ -440,17 +551,29 @@ async function sessionStart() {
     const { found, lost, stop, unknown } = reconcile(rows)
     if (tick.mismatch && found.length === 0) { save(); return '' }
     delete tick.mismatch
-    // What this checkout noted and the board no longer lists was released, taken over or lapsed while it was away.
-    const gone = lost.filter(({ reason }) => reason !== 'lapsed')
+    // What this session noted and the board no longer lists was released or taken over while it was away.
+    const gone = lost.filter(({ reason }) => reason === '')
     if (gone.length > 0) lines.push(`- No longer yours: ${labels(gone.map(({ ref }) => ref))}. Do not work on ${gone.length === 1 ? 'it' : 'them'}.`)
     dropQueued(stop)
-    forget([...lost.map(({ ref }) => ref), ...unknown])
+    // A lapsed card stays noted: its session may take it back, and a stopped one ends with its recover.
+    forget([...gone.map(({ ref }) => ref), ...unknown])
     if (rows.length === 0) lines.push('- You hold no cards.')
+    // my_claims lists every card of the account. Only what this session took is shown as its own;
+    // a card live under a label is a session at work, and is never offered for recovery.
     for (const row of rows.slice(0, 10)) {
       const card = safeKey(row.key) ?? row.id
+      const ref = refOf(card) ?? refOf(row.id)
+      const name = `"${sanitizeBoardText(row.untrusted_text?.name, NAME_MAX)}" (${card})`
+      const under = sanitizeBoardText(String(row.label ?? row.session ?? ''), 80)
       const lease = row.stale === true ? 'lease lapsed' : Number.isFinite(row.leaseMin) ? `lease ${Math.round(row.leaseMin)} min` : `lease until ${clockTime(row.leaseUntil)}`
-      const asked = row.stop === true && row.stale !== true ? '. A person asked for it back: release_item now with a handoff note, do not finish it' : ''
-      lines.push(`- Held: "${sanitizeBoardText(row.untrusted_text?.name, NAME_MAX)}" (${card}), label ${sanitizeBoardText(String(row.label ?? row.session ?? ''), 80)}, ${lease}${asked}.`)
+      const asked = stopAsked(row.stop) && row.stale !== true ? '. A person asked for it back: release_item now with a handoff note, do not finish it' : ''
+      // A board that does not say live or yours: what is held, and no more.
+      if (typeof row.live !== 'boolean') lines.push(`- Held: ${name}, label ${under}, ${lease}${asked}.`)
+      else if (row.stale === true) lines.push(`- Lapsed: ${name}, label ${under}, ${lease}.`)
+      else if (ref && taken(ref)) lines.push(`- This session's: ${name}, label ${under}, ${lease}${asked}.`)
+      else if (row.live) lines.push(`- Live under label ${under} (a session is at work on it): ${name}. Leave it.`)
+      else if (row.yours === true) lines.push(`- Quiet, this connection's: ${name}, label ${under}, ${lease}${asked}. Take it up only if it was your work.`)
+      else lines.push(`- Held through another connection: ${name}, label ${under}. Leave it.`)
     }
     if (rows.length > 10) lines.push(`- And ${rows.length - 10} more: my_claims lists them.`)
     for (const ref of stop) state.claims[ref].stopNoted = true
@@ -470,8 +593,9 @@ async function sessionStart() {
   save()
   if (!rows && !inbox.ok) lines.push(`- The board could not be read (${claims.reason}).`)
   lines.push(ROUTINE)
-  if (rows && rows.length > 0 && tick.renews === true) lines.push('The hook renews these leases while you work.')
-  if (rows && rows.length > 0 && tick.renews === false) { tick.unrenewedNoted = true; save(); lines.push(`The hook is not renewing these leases. ${RENEW_YOURSELF}`) }
+  // Said only of cards this session is watching: it renews no other.
+  if (rows && mine().length > 0 && tick.renews === true) lines.push('The hook renews the leases on this session\'s cards while you work.')
+  if (rows && mine().length > 0 && tick.renews === false) { tick.unrenewedNoted = true; save(); lines.push(`The hook is not renewing this session's leases. ${RENEW_YOURSELF}`) }
   return lines.join('\n')
 }
 
@@ -479,7 +603,7 @@ async function sessionStart() {
 
 /** One line for the person, at most once per cooldown: the agent is not blocked. */
 function stopNote() {
-  const refs = held()
+  const refs = mine()
   if (refs.length === 0 || client !== 'claude-code') return null
   if (now - Date.parse(state.stopNotedAt ?? '') < STOP_NOTE_COOLDOWN_MS) return null
   state.stopNotedAt = iso()
@@ -493,9 +617,9 @@ function stopNote() {
 
 /** A notice a Stop could not deliver, joined to this one. Grok ignores passive output, so it keeps waiting there. */
 function withPending(notice) {
-  if (client === 'grok' || typeof tick.pendingNotice !== 'string') return notice
-  const all = [tick.pendingNotice, notice].filter(Boolean).join('\n\n')
-  delete tick.pendingNotice
+  if (client === 'grok' || typeof own.pendingNotice !== 'string') return notice
+  const all = [own.pendingNotice, notice].filter(Boolean).join('\n\n')
+  delete own.pendingNotice
   save()
   return all
 }
@@ -537,7 +661,7 @@ async function main() {
     if (input.stopHookActive) return
     // Stop cannot hand the agent text without blocking it, so a notice waits for the next turn.
     const due = await beat()
-    if (due.notices.length > 0) { tick.pendingNotice = due.notices.join('\n\n'); save() }
+    if (due.notices.length > 0) { own.pendingNotice = due.notices.join('\n\n'); save() }
     emit(due.systemMessage && client === 'claude-code' ? { systemMessage: due.systemMessage } : stopNote())
   }
 }

@@ -344,7 +344,7 @@ test('a failed routine write is queued without its claim token, and replayed wit
 
 test('a queued write for a card is dropped, not replayed, once the card is lost, taken over or stopped', async () => {
   for (const [name, answer, pattern] of [
-    ['lost', { ok: false, renewed: [], lost: [{ card: 'PMS-12', reason: 'taken over' }] }, /1 queued board write[^.]*dropped/],
+    ['lost', { ok: false, renewed: [], lost: [{ card: 'PMS-12', why: 'taken over' }] }, /1 queued board write[^.]*dropped/],
     ['stop', { ok: true, renewed: ['PMS-12'], stop: ['PMS-12'] }, /1 queued board write[^.]*dropped/],
   ]) {
     const server = await board({ my_claims: { claims: [row()] }, heartbeat: answer })
@@ -354,6 +354,8 @@ test('a queued write for a card is dropped, not replayed, once the card is lost,
       sync('post-tool-failure', root, { hook_event_name: 'PostToolUseFailure', tool_name: `${CONNECTOR}update_item`, tool_input: { claim: TOKEN, rev: 3, name: 'Refund flow v2' }, error: 'socket hang up' })
       queueWrite(root, queued(9, { itemId: OTHER, fields: { Status: 'QA' } }))
       assert.equal(readOutbox(root).length, 2)
+      // A card a person took is no longer listed for this account.
+      if (name === 'lost') server.table.set('my_claims', { claims: [] })
       const notice = context(await run('post-tool', root, bash, { at: T0 + 11 * MINUTE }))
       assert.match(notice, pattern, name)
       assert.deepEqual(readOutbox(root).map((entry) => entry.n), [9], `${name}: only the other card's write is left`)

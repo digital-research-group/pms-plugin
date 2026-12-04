@@ -23,10 +23,14 @@ export function heldCards(file, profile = '') {
     .map(([ref, entry]) => (typeof entry.key === 'string' && SAFE_KEY.test(entry.key) ? entry.key : typeof entry.id === 'string' && UUID.test(entry.id) ? entry.id : ref))
 }
 
-const REASONS = new Map([['taken over', 'taken over'], ['takenover', 'taken over'], ['released', 'released'], ['stopped', 'stopped'], ['lapsed', 'lapsed'], ['expired', 'lapsed']])
+// The board's `why` for a card a heartbeat did not renew (docs/agent-harness/heartbeat-contract.md on the server).
+const REASONS = new Map([['taken over', 'taken over'], ['takenover', 'taken over'], ['released', 'released'], ['stopped', 'stopped'], ['lapsed', 'lapsed'], ['expired', 'lapsed'], ['refused', 'refused'], ['unknown', 'unknown']])
 
-/** A board's reason for a lost card as one of four fixed words, or '': board text is never printed as it came. */
+/** A board's reason for a lost card as one of six fixed words, or '': board text is never printed as it came. */
 export const lostReason = (value) => (typeof value === 'string' ? REASONS.get(value.trim().toLowerCase().replace(/[_-]+/g, ' ')) ?? '' : '')
+
+/** A person asked for the card back: `stop` is the instruction as a sentence on a reply or a row, and true on a refusal. */
+export const stopAsked = (value) => value === true || (typeof value === 'string' && value.trim() !== '')
 
 /** A lost, stop, renewed or needsClaim list as [{ card, reason }]: the board may send ids, keys or objects. */
 export function cardList(list) {
@@ -35,6 +39,6 @@ export function cardList(list) {
     if (typeof entry === 'string') return { card: entry, reason: '' }
     if (!isMap(entry)) return null
     const card = [entry.card, entry.key, entry.id, entry.itemId].find((value) => typeof value === 'string' && value)
-    return card ? { card, reason: lostReason(entry.reason) } : null
+    return card ? { card, reason: lostReason(entry.why ?? entry.reason) } : null
   }).filter(Boolean)
 }

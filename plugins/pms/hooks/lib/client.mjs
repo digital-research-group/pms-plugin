@@ -72,6 +72,8 @@ export function normalizeInput(raw, client) {
     stopHookActive: pick('stop_hook_active', 'stopHookActive') === true,
     cwd: String(value.cwd || value.workspaceRoot || ''),
     source: String(value.source ?? ''),
+    // Which session of the client sent this: several can share one checkout and one board connection.
+    sessionId: String(pick('session_id', 'sessionId') ?? ''),
     isEdit: paths !== null,
     editPaths: paths ?? [],
   }
