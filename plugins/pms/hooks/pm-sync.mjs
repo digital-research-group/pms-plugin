@@ -29,7 +29,9 @@ import {
   parseRepoContext, pruneState, renderLog, sanitizeBoardText, saveState, scanTracked, sessionCards, stateFilePath, WRITE_ACTIONS,
   writeLogFile,
 } from './lib/mirror.mjs'
-import { clearWrite, OUTBOX_LIMIT, OUTBOX_RELATIVE, queueWrite, readOutbox } from './lib/outbox.mjs'
+import { claimsFilePath, heldCards } from './lib/claims.mjs'
+import { profileOf } from './lib/keychain.mjs'
+import { cardOfWrite, clearWrite, OUTBOX_LIMIT, OUTBOX_RELATIVE, queueWrite, readOutbox } from './lib/outbox.mjs'
 import { cachedTrust, configNearby, configTrust, gitText, originUrl, ownCommits, readHead, repoInfo, rootKey } from './lib/repo.mjs'
 import { gitEvent, isReadOnlyCommand } from './lib/shell.mjs'
 
@@ -291,7 +293,10 @@ function catchUpLine() {
 }
 
 // The writes the server de-duplicates by requestId. The others reject one; they set a value, so a replay is safe as it is.
-const KEYED_ACTIONS = new Set(['create_item', 'add_comment'])
+const KEYED_ACTIONS = new Set(['create_item', 'add_comment', 'set_status', 'release_item'])
+// What a failed call queues for a later replay: the board writes, and the routine's notes and releases.
+// take_next is not here: the agent retries it itself, with the requestId it already has.
+const QUEUED_ACTIONS = new Set([...WRITE_ACTIONS, 'set_status', 'release_item'])
 
 /** How a queued write is replayed: with its original requestId, a fresh one, or as it was. */
 function replayKey(entry) {
@@ -314,7 +319,7 @@ function outboxText(root) {
     `${n} board write${n === 1 ? '' : 's'} failed earlier and ${n === 1 ? 'is' : 'are'} queued in ${OUTBOX_RELATIVE}. Replay each as its own call`
       + ' with the same requestId, so a write that did land is not applied twice; a successful replay clears it from the queue.'
       + ' Call repo_context first: if it shows the card changed after the write was queued, ask the person you are working with instead of replaying it.',
-    ...entries.map((entry) => `- ${entry.at ?? 'unknown'} ${entry.tool} ${replayKey(entry)} arguments ${clip(JSON.stringify(entry.arguments ?? {}))}`),
+    ...entries.map((entry) => `- ${entry.at ?? 'unknown'} ${entry.tool} ${replayKey(entry)} arguments ${clip(JSON.stringify(entry.arguments ?? {}))}${entry.byClaim ? ' (add your current claim token)' : ''}`),
     dropped ? `${dropped} older queued write${dropped === 1 ? ' was' : 's were'} dropped when the queue passed ${OUTBOX_LIMIT}; check the board for them.` : '',
   ].filter(Boolean).join('\n')
 }
@@ -344,17 +349,40 @@ function scan() {
 
 // ---- Board calls -----------------------------------------------------------------------
 
-/** A failed board call changed nothing: queue a write for replay, and ask for it again now. */
+/** The wait a rate-limited call was told, in seconds: 0 when it was limited with no time given, null when it was not. */
+function rateLimitWait() {
+  let said = input.error
+  try { said += ` ${JSON.stringify(input.toolResponse ?? '')}` } catch { /* Not serialisable: the error text will do. */ }
+  if (!/Rate limited/i.test(said)) return null
+  const seconds = Number(/waitSec\W{0,4}(\d{1,5})/.exec(said)?.[1])
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0
+}
+
+/**
+ * A failed board call changed nothing: queue a write for replay, and ask for it again. A
+ * rate limit is the one failure that must not be redone at once: the board said how long to wait.
+ */
 function boardFailure({ call, hookEventName }) {
-  const isWrite = WRITE_ACTIONS.has(call.action)
+  const isWrite = QUEUED_ACTIONS.has(call.action)
   const requestId = requestIdOf(call, input.toolInput)
   if (isWrite) {
-    const { dropped } = queueWrite(root, { at: iso(), tool: input.toolName, arguments: input.toolInput, requestId })
+    // A write that went by claim token names no card. With one card held, it was for that one.
+    const byClaim = typeof call.args?.claim === 'string'
+    const held = byClaim && !cardOfWrite(input.toolInput) ? heldCards(claimsFilePath(localFile), profileOf(process.env)) : []
+    const card = cardOfWrite(input.toolInput) ?? (held.length === 1 ? held[0] : null)
+    const { dropped } = queueWrite(root, { at: iso(), tool: input.toolName, arguments: input.toolInput, requestId, ...(byClaim ? { card, byClaim } : {}) })
     if (dropped > 0) { local.outboxDropped = (Number(local.outboxDropped) || 0) + dropped; saveLocal() }
+  }
+  const again = requestId ? ` with the same requestId "${requestId}"` : KEYED_ACTIONS.has(call.action) ? ' with a requestId' : ''
+  const wait = rateLimitWait()
+  if (wait !== null) {
+    inject(hookEventName, `The ${config.board.name} board call (${call.action}) was rate limited and changed nothing.`
+      + `${isWrite ? ` It is queued in ${OUTBOX_RELATIVE}.` : ''}`
+      + ` Do not retry before ${wait ? `${wait} seconds` : 'the wait the board gave'} have passed: carry on with your work and send it later${again}.`)
   }
   inject(hookEventName, `The ${config.board.name} board write (${call.action}) FAILED and changed nothing.`
     + `${isWrite ? ` It is queued in ${OUTBOX_RELATIVE}.` : ''}`
-    + ` Redo it now as its own call${requestId ? ` with the same requestId "${requestId}"` : KEYED_ACTIONS.has(call.action) ? ' with a requestId' : ''} before continuing,`
+    + ` Redo it now as its own call${again} before continuing,`
     + ' then confirm the card shows the lane you intended.')
 }
 
@@ -535,7 +563,7 @@ function postTool() {
     if (looksFailed(input.toolResponse)) boardFailure({ call, hookEventName: 'PostToolUse' })
     if (call.action === 'repo_context') quiet(recordRepoContext(call, input.toolResponse))
     const notes = recordConnectorCall(call, input.toolResponse)
-    if (WRITE_ACTIONS.has(call.action)
+    if (QUEUED_ACTIONS.has(call.action)
       && clearWrite(root, { tool, arguments: input.toolInput, requestId: requestIdOf(call, input.toolInput) }) > 0
       && readOutbox(root).length === 0 && local.outboxDropped) {
       delete local.outboxDropped

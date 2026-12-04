@@ -65,9 +65,12 @@ export async function callTool({ url, key, name, args = {}, timeoutMs = CALL_TIM
   if (!response.ok) return { ok: false, reason: `the board answered ${response.status}` }
   let message
   try { message = await response.json() } catch { return { ok: false, reason: 'the board sent an unreadable answer' } }
-  if (message?.error) return { ok: false, reason: message.error?.message === 'Tool not available' ? 'this connection does not hold that tool' : 'the board refused the call', unavailable: message.error?.message === 'Tool not available' }
+  // `unavailable`: this key may not call the tool at all. `rejected`: the board answered and said no.
+  // Both are answers, not outages: the caller must not read either as a renewal.
+  if (message?.error) return { ok: false, reason: message.error?.message === 'Tool not available' ? 'this connection does not hold that tool' : 'the board refused the call', unavailable: message.error?.message === 'Tool not available', rejected: true }
   const result = message?.result
   const text = Array.isArray(result?.content) ? result.content.find((part) => typeof part?.text === 'string')?.text : null
-  if (result?.isError) return { ok: false, reason: text === 'Rate limited' ? 'rate limited' : 'the board refused the call' }
+  const limited = typeof text === 'string' && text.startsWith('Rate limited')
+  if (result?.isError) return { ok: false, reason: limited ? 'rate limited' : 'the board refused the call', rejected: !limited }
   try { return { ok: true, data: JSON.parse(text) } } catch { return { ok: false, reason: 'the board sent an unreadable answer' } }
 }

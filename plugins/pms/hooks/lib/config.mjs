@@ -120,6 +120,11 @@ function logOf(value, root, errors, fallback) {
 }
 
 export const DEFAULT_HEARTBEAT_MINUTES = 10
+// The board calls a card quiet once its session made no holder call for 20 minutes (the server's
+// SESSION_LIVE_MINUTES), and a sibling session of the connection may then recover it. A beat must
+// land twice inside that window, so the interval is at most half of it.
+export const BOARD_LIVE_MINUTES = 20
+export const MAX_HEARTBEAT_MINUTES = BOARD_LIVE_MINUTES / 2
 // The board's own default: a renewal that asked for less would not shorten a lease, only fail to extend it.
 export const DEFAULT_LEASE_MINUTES = 120
 export const MAX_LEASE_MINUTES = 240
@@ -151,7 +156,7 @@ function claimsOf(value, warnings) {
   if (typeof claims.url === 'string' && claims.url.trim() !== '') url = claims.url.trim()
   if (claims.heartbeat !== undefined && typeof claims.heartbeat !== 'boolean') warnings.push('claims.heartbeat must be true or false (using true)')
   const leaseMinutes = Math.round(number('lease_minutes', DEFAULT_LEASE_MINUTES, 5, MAX_LEASE_MINUTES))
-  let heartbeatMinutes = number('heartbeat_minutes', DEFAULT_HEARTBEAT_MINUTES, 1, 120)
+  let heartbeatMinutes = number('heartbeat_minutes', DEFAULT_HEARTBEAT_MINUTES, 1, MAX_HEARTBEAT_MINUTES)
   // A beat must land at least twice inside one lease, or one missed beat loses the card.
   if (heartbeatMinutes * 2 > leaseMinutes) {
     warnings.push(`claims.heartbeat_minutes must be at most half of lease_minutes (using ${Math.floor(leaseMinutes / 2)})`)

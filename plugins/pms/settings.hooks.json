@@ -38,7 +38,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__.*__(items|files|create_item|update_item|move_item|add_comment|attach_file_from_url|get_item|search_items|search|repo_context|link_item_github|update_item_github_link)|Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "mcp__.*__(items|files|create_item|update_item|move_item|add_comment|attach_file_from_url|set_status|release_item|get_item|search_items|search|repo_context|link_item_github|update_item_github_link)|Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",

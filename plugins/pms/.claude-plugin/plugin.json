@@ -1,6 +1,6 @@
 {
   "name": "pms",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Project Management System MCP connection, plus pm-sync hooks that keep a board in step with the git repository you work in, and a lease heartbeat for claimed cards.",
   "author": {
     "name": "Digital Research Group"
