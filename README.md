@@ -104,28 +104,70 @@ On a board where several agents work at once, an agent takes a card with `take_n
 (or `claim_item` for a named one). The claim carries a lease of two hours, and every
 `set_status` renews it. While the lease is alive the board shows the card as "Working
 now"; when it runs out the card shows as "Stale" and anyone may take it over. The
-`pm-heartbeat` hook watches the cards the session holds and, where the board lets a hook
-renew, keeps their leases alive while the agent works.
+`pm-heartbeat` hook watches the cards the session holds and keeps their leases alive
+while the agent works.
 
-The board's own instructions are the routine: the hook prints no steps of its own. It
-tells Claude what it holds, and three things the moment it learns them:
+**What a beat is.** Every 10 minutes while the agent works, the hook calls
+`heartbeat { cards: [...] }` with the keys of the cards this session took or recovered,
+and no others. Naming a card does two things on the board: it renews the lease, and it
+says this session is at work on the card. The board calls a card quiet once its session
+has made no holder call for 20 minutes (a write, a note, a recover, or a heartbeat that
+names it), and a quiet card may be recovered by another session of the same connection.
+So the interval (10 minutes, `heartbeat_minutes`, never more) is half the board's
+20 minute window, and two beats land inside it. Several sessions can share one
+connection and one checkout: each names only its own cards, a session that has taken
+nothing sends nothing, and the hook never sends the bare `heartbeat {}`, which would
+renew every lease of the connection, a dead session's too.
 
-- **Lost.** The card was taken over, released, stopped or its lease lapsed. Claude is
-  told to stop work on it and why, and never to take it again on its own.
+The board answers `{ ok, renewed, leaseUntil?, lost?, stop? }`. `renewed` and `stop` list
+cards, and `lost` lists `{ card, why }`. `ok: false` is not a failed call: it reports a
+card. The board's own instructions are the routine: the hook prints no steps of its own.
+It tells Claude these things the moment it learns them:
+
+- **Taken over or released.** Claude is told to stop work on the card and why, and never
+  to take it again on its own.
+- **Stopped.** A person asked for the card and its lease then ran out. Claude is told
+  that `claim_item { card, recover: true }` ends it cleanly, and not to finish it.
+- **Lapsed.** The lease ran out and nobody took the card. Claude is told once that a
+  `set_status` note with its claim token, or a recover, takes it back. The hook keeps
+  watching the card.
+- **Refused.** The lease is live but the board will not renew it: the board is frozen,
+  the card belongs to a file-owned project, or the connection may no longer edit it.
+  Claude is told once to wait or to ask you.
 - **Stop.** A person asked for the card back. Claude is told to release it now with a
-  handoff note and not to finish it.
-- **Not renewed.** Only an explicit renewed answer from the board counts as a renewal. A
-  hook key that may not call `heartbeat`, a board that asks for a claim token, an answer
-  the hook does not know, or a refused call all mean "not renewed": Claude is told once
-  per session that the hook is not keeping the lease alive and that its own `set_status`
-  notes are what renew it. Where `heartbeat` is not allowed the hook still reads
-  `my_claims` every interval, so lost and stop are still seen.
+  handoff note and not to finish it. On a reply to the agent `stop` is the instruction
+  as a sentence; the hook prints its own fixed words, never the board's.
+- **Not renewed.** Only a card the reply lists under `renewed` counts as renewed. An
+  older board that does not take `cards`, a hook key that may not call `heartbeat`, an
+  answer the hook does not know, or a refused call all mean "not renewed": Claude is told
+  once per session that the hook is not keeping the lease alive and that its own
+  `set_status` notes are what renew it. Where `heartbeat` is not allowed the hook still
+  reads `my_claims` every interval, so lost and stop are still seen.
 
-The hook tracks cards by id and key, from the `take_next` and `claim_item` results it
-sees. It never keeps a claim token: not in its state file, not in a call to the board,
-and not in the outbox.
+**Whose card it is.** `my_claims` lists every card of the account, and on an
+agent-managed board each row carries `label` and `live` (a session is at work on it) and
+`yours` (under the label sent, or this connection's and not live). At session start the
+hook shows as "This session's" only what this session itself took. A card that is live
+under a label is shown as a session at work and is never offered for recovery: the board
+refuses a recover under another label, and a release with no claim token, while a card
+is live (`otherSession: true`). A quiet card of the connection is shown as quiet, to be
+taken up only if it was that agent's work; the exact label always recovers, and a quiet
+or lapsed claim is recovered by card key from the same connection, so a restart on a
+renamed branch still finds its card.
 
-It needs a **hook key**: a second, much narrower credential for your connection. With it
+The hook tracks cards by id and key, with the session that took them, from the
+`take_next` and `claim_item` results it sees. It never keeps a claim token: not in its
+state file, not in a call to the board, and not in the outbox.
+
+**Server version.** This matches the board server's pull request 376 (the merged agent
+routine, on `stage`). The plugin release and the server's production release go out
+together: against an older server the `cards` request is refused, nothing is renewed,
+and the hook says so once.
+
+It needs a **hook key**: a second, much narrower credential for your connection. It may
+call only `heartbeat`, `my_claims`, `next_work` and `list_notifications`, and of those
+only what the connection itself holds. The Builder agent preset holds `heartbeat`, so a
+Builder connection's hook key can renew. With it
 the hook can renew leases and read the agent's own claims and its inbox.
 It cannot create, change, move or comment on anything, and it can never do more than
 the connection itself.
@@ -183,8 +225,8 @@ can work at the same time.
 
 | Hook | Called when | What it does |
 | --- | --- | --- |
-| `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the cards this connection holds, any that a person asked back or that are no longer its own, its unread notifications, and one line naming the routine tools. About 220 characters when nothing is held. |
-| `PostToolUse` | After a routine board call, an edit or a shell command | Notes a `take_next`, `claim_item` or `release_item` Claude made, and a stop or a loss in any routine result. A new card is checked once against `my_claims`. When ten minutes have passed since the last beat, renews every lease this session holds, or reads `my_claims` where it may not renew. A renewed lease prints nothing. |
+| `SessionStart` | A session starts, resumes, or is compacted | Reads the board with the hook key and gives Claude the account's cards, each marked as this session's, live under another session's label, quiet, or lapsed; any that a person asked back or that are no longer its own; its unread notifications; and one line naming the routine tools. About 220 characters when nothing is held. |
+| `PostToolUse` | After a routine board call, an edit or a shell command | Notes a `take_next`, `claim_item` or `release_item` Claude made, and a stop or a loss in any routine result. A new card is checked once against `my_claims`. When ten minutes have passed since this session's last beat, sends `heartbeat { cards }` for the cards this session took, or reads `my_claims` where it may not renew. A renewed lease prints nothing. |
 | `UserPromptSubmit` | You send a prompt | Renews when due. |
 | `Stop` | Claude finishes its reply | Renews when due. Shows you one line naming the cards the session still holds. It never blocks. |
 

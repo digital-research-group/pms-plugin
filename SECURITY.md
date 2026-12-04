@@ -10,7 +10,10 @@ vulnerability"). Do not open a public issue.
 - No keys, tokens or passwords ship with it. Signing in to the MCP server stores your own
   token in Claude Code; the plugin only names the server's public address.
 - An optional hook key, if you add one, is kept in your system keychain and nowhere else. On a machine several accounts share, each account's key has its own keychain entry. In a cloud session it comes from the `PMS_HOOK_KEY` secret instead, and is sent only to the host named in `PMS_HOOK_KEY_HOST`.
-  It can renew task leases and read the agent's own claims and inbox. A claim token (the
+  The server lets it call only `heartbeat`, `my_claims`, `next_work` and
+  `list_notifications`, and only those the connection itself holds: it can renew task
+  leases and read the agent's own claims and inbox, and it cannot claim, release or write
+  a card. A heartbeat names card keys and never a claim token. A claim token (the
   right to write one card) is never kept by the hooks: not in their state files, not in
   `.pm-sync/outbox.jsonl`, and not in any call they make. The
   heartbeat hook sends it only to the board address, over https (http on localhost

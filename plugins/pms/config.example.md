@@ -67,8 +67,10 @@ enforce:
 claims:
   # The session label the agent claims cards with. It shows on the card. No spaces, 40 characters at most.
   session: YOUR-ACCOUNT/your-team
-  # Check the cards this session holds this often while the agent works, and renew their
-  # leases where the board lets a hook renew.
+  # Name the cards this session took to the board this often while the agent works: that
+  # renews their leases and keeps them live under this session's label. From 1 to 10: the
+  # board calls a card quiet after 20 minutes with no holder call, and another session of
+  # the same connection may then recover it, so two beats must land inside that window.
   heartbeat_minutes: 10
   # How long each renewal keeps a card. At least twice heartbeat_minutes, at most 240.
   lease_minutes: 120
